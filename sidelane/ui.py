@@ -285,3 +285,98 @@ def info_dialog(root: tk.Misc, title: str, text: str) -> None:
            pady=5).pack(anchor="e")
     center_window(win, root)
     win.bind("<Escape>", lambda _e: win.destroy())
+
+
+def ask_password(parent: tk.Misc, title: str, subtitle: str = "", ok_text: str = "Войти",
+                 allow_empty: bool = False, initial: str = "", error: str = "") -> str | None:
+    """Модальный запрос пароля. Возвращает строку (возможно пустую) или None при отмене."""
+    win = tk.Toplevel(parent)
+    win.withdraw()
+    win.title(f"Sidelane — {title}")
+    win.configure(background=BG)
+    win.resizable(False, False)
+    win.transient(parent)
+    result: dict[str, str | None] = {"value": None}
+
+    card = tk.Frame(win, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+    card.pack(fill="both", expand=True, padx=1, pady=1)
+    inner = tk.Frame(card, bg=PANEL)
+    inner.pack(padx=24, pady=18)
+
+    tk.Label(inner, text=title, bg=PANEL, fg=FG,
+             font=font(13, "bold")).pack(anchor="w")
+    if subtitle:
+        tk.Label(inner, text=subtitle, bg=PANEL, fg=MUTED, font=font(8),
+                 wraplength=400, justify="left").pack(anchor="w", pady=(4, 10))
+
+    var = tk.StringVar(value=initial or "")
+    entry_row = tk.Frame(inner, bg=PANEL)
+    entry_row.pack(fill="x")
+    entry = tk.Entry(entry_row, textvariable=var, show="•", bg="#0b1421", fg=FG,
+                     insertbackground=FG, relief="flat", highlightthickness=1,
+                     highlightbackground=BORDER, highlightcolor=ACCENT,
+                     font=font(10), width=28)
+    entry.pack(side="left", fill="x", expand=True, ipady=6)
+    eye = Button(entry_row, "Показать", None, kind="quiet", size=7, padx=8, pady=4)
+    eye.pack(side="left", padx=(6, 0))
+
+    err_label = tk.Label(inner, text=error or "", bg=PANEL, fg=RED, font=font(8),
+                         wraplength=400, justify="left")
+    err_label.pack(anchor="w", pady=(6, 0))
+
+    buttons = tk.Frame(inner, bg=PANEL)
+    buttons.pack(fill="x", pady=(10, 0))
+
+    def close() -> None:
+        try:
+            win.grab_release()
+        except tk.TclError:
+            pass
+        win.destroy()
+
+    def cancel(_event=None) -> None:
+        result["value"] = None
+        close()
+
+    def submit(_event=None) -> None:
+        value = var.get().strip()
+        if not value and not allow_empty:
+            err_label.configure(text="Введите пароль лобби.")
+            entry.focus_set()
+            return
+        result["value"] = value
+        close()
+
+    def toggle_eye() -> None:
+        hidden = entry.cget("show") != ""
+        entry.configure(show="" if hidden else "•")
+        eye.set_text("Скрыть" if hidden else "Показать")
+
+    eye._command = toggle_eye
+    Button(buttons, "Отмена", cancel, kind="quiet", size=9, padx=12,
+           pady=5).pack(side="right")
+    Button(buttons, ok_text, submit, kind="primary", size=9, weight="bold",
+           padx=14, pady=5).pack(side="right", padx=(0, 6))
+
+    win.protocol("WM_DELETE_WINDOW", cancel)
+    win.bind("<Escape>", cancel)
+    entry.bind("<Return>", submit)
+    entry.focus_set()
+
+    win.update_idletasks()
+    try:
+        px = parent.winfo_rootx() + (parent.winfo_width() - win.winfo_reqwidth()) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - win.winfo_reqheight()) // 3
+    except tk.TclError:
+        px = py = 0
+    win.geometry(f"+{max(0, px)}+{max(0, py)}")
+    win.deiconify()
+    win.lift()
+    try:
+        win.grab_set()
+    except tk.TclError:
+        pass
+    entry.focus_set()
+    entry.icursor("end")
+    win.wait_window(win)
+    return result["value"]

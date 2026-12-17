@@ -124,7 +124,8 @@ class FriendsDialog(tk.Toplevel):
 
             if lobby and lobby.get("role") == "h":
                 code = lobby.get("code", "")
-                tk.Label(texts, text=f"Лобби · код {code} · портов: {len(shares)}",
+                suffix = " · под паролем" if lobby.get("locked") else ""
+                tk.Label(texts, text=f"Лобби · код {code} · портов: {len(shares)}{suffix}",
                          bg=PANEL, fg=ACCENT_TEXT, font=font(8)).pack(anchor="w", pady=(2, 0))
                 btn = Button(top, "Войти в лобби",
                              lambda s=sid, l=lobby: self._join_lobby(s, l),

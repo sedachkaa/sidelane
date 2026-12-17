@@ -15,8 +15,8 @@ from .port_picker import PortPicker
 from .tunnel import SidelaneEngine, human_bytes
 from .ui import (
     ACCENT, ACCENT_SOFT, ACCENT_TEXT, BG, BORDER, Button, CARD, DIM, FG, GREEN, MONO,
-    MUTED, PANEL, PANEL_2, RED, ScrollFrame, YELLOW, clip, draw_logo, font,
-    info_dialog, make_avatar, make_avatar_photo, setup_style,
+    MUTED, PANEL, PANEL_2, RED, ScrollFrame, YELLOW, ask_password, clip, draw_logo,
+    font, info_dialog, make_avatar, make_avatar_photo, setup_style,
 )
 
 
@@ -41,6 +41,11 @@ class App:
 
         self._log_lines = 0
         self._closing = False
+        self._polling = False
+        self._tray_icon = None
+        self._tray_actions: queue.Queue = queue.Queue()
+        self._tray_notified = False
+        self._join_attempt: dict | None = None
         self._code_visible = False
         self.member_rows: dict[int, dict] = {}
         self._members_sig: tuple = ()
@@ -296,8 +301,19 @@ class App:
     def _on_create_lobby(self) -> None:
         if self._busy():
             return
+        password = ask_password(
+            self.root,
+            "Создать лобби",
+            "Задайте пароль для входа в лобби. Оставьте поле пустым — лобби будет "
+            "открытым для всех друзей.",
+            ok_text="Создать лобби",
+            allow_empty=True,
+        )
+        if password is None:
+            return
+        self._join_attempt = None
         self._set_welcome_error("Создаю лобби…", ACCENT_TEXT)
-        self.engine.create_lobby()
+        self.engine.create_lobby(password=password)
 
     def _on_join_code(self) -> None:
         if self._busy():
@@ -306,6 +322,10 @@ class App:
         if not code:
             self._set_welcome_error("Введите код лобби, например ABC123.", YELLOW)
             return
+        self._join_attempt = {
+            "kind": "code", "code": code.upper(), "host_id": 0,
+            "host_name": "", "password": "",
+        }
         self._set_welcome_error(f"Подключаюсь к лобби {code.upper()}…", ACCENT_TEXT)
         self.engine.join_lobby_by_code(code)
 
@@ -313,8 +333,13 @@ class App:
         if self._busy():
             return
         code = str(lobby.get("code") or "")
+        self._join_attempt = {
+            "kind": "friend", "code": code, "host_id": int(sid),
+            "host_name": str(lobby.get("host_name") or ""), "password": "",
+        }
         self._set_welcome_error(f"Подключаюсь к лобби {code}…", ACCENT_TEXT)
-        self.engine.join_lobby(sid, code=code, host_name=str(lobby.get("host_name") or ""))
+        self.engine.join_lobby(sid, code=code,
+                               host_name=str(lobby.get("host_name") or ""), password="")
 
     def _join_direct(self, sid: int, share: dict) -> None:
         if self._busy():
@@ -528,10 +553,28 @@ class App:
             except tk.TclError:
                 pass
 
-    def _copy_text(self, text: str, label: str) -> None:
+    def _copy_text(self, text: str, label: str, button: Button | None = None) -> None:
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self._log("info", f"{label} скопирован")
+        if button is not None:
+            try:
+                button.set_text("Скопировано")
+                self.root.after(1400, lambda b=button: self._reset_chip_copy(b))
+            except tk.TclError:
+                pass
+
+    def _reset_chip_copy(self, button: Button) -> None:
+        try:
+            if button.winfo_exists():
+                button.set_text("Копировать")
+        except tk.TclError:
+            pass
+
+    def _copy_button(self, parent, text: str, label: str) -> Button:
+        button = Button(parent, "Копировать", None, kind="quiet", size=7, padx=8, pady=3)
+        button._command = lambda b=button, t=text, l=label: self._copy_text(t, l, b)
+        return button
 
     def _leave_lobby_click(self) -> None:
         if self.lobby is None:
@@ -651,11 +694,14 @@ class App:
         lobby = self.lobby
         is_host = bool(lobby.get("is_host"))
         host_name = str(lobby.get("host_name") or "")
+        locked = bool(lobby.get("locked"))
         if self.header_role is not None:
             try:
                 self.header_role.configure(text="Хостинг" if is_host else "В лобби")
-                self.header_sub.configure(
-                    text=(f"· {host_name}" if is_host else f"· хост {host_name}"))
+                sub = f"· {host_name}" if is_host else f"· хост {host_name}"
+                if locked:
+                    sub += " · под паролем"
+                self.header_sub.configure(text=sub)
             except tk.TclError:
                 pass
         if self.header_dot is not None:
@@ -675,6 +721,8 @@ class App:
         if self.members_foot is not None:
             text = ("Код лобби — в шапке окна (кнопка «Показать»)." if is_host
                     else f"Хост лобби: {host_name}")
+            if locked:
+                text += " Лобби под паролем."
             try:
                 self.members_foot.configure(text=text)
             except tk.TclError:
@@ -903,11 +951,10 @@ class App:
                 Button(row, "✕", lambda k=share["key"]: self.engine.remove_share(k),
                        kind="danger", size=8, padx=8, pady=2).pack(side="right",
                                                                     padx=(4, 8), pady=6)
-                Button(row, "Копировать",
-                       lambda s=share: self._copy_text(
-                           f"127.0.0.1:{s['port']}", f"Адрес 127.0.0.1:{s['port']}"),
-                       kind="quiet", size=7, padx=8, pady=3).pack(side="right",
-                                                                  padx=(0, 4), pady=6)
+                self._copy_button(
+                    row, f"127.0.0.1:{share['port']}",
+                    f"Адрес 127.0.0.1:{share['port']}",
+                ).pack(side="right", padx=(0, 4), pady=6)
                 Button(row, "Трансляция", lambda s=share: self._broadcast_info(s),
                        kind="quiet", size=7, padx=8, pady=3).pack(side="right",
                                                                   padx=(0, 4), pady=6)
@@ -931,10 +978,8 @@ class App:
                          font=(MONO, 9, "bold")).pack(side="left", padx=(12, 0))
                 Button(row, "Отключиться", self.engine.stop_join, kind="soft", size=8,
                        padx=10, pady=3).pack(side="right", padx=(0, 8), pady=6)
-                Button(row, "Копировать",
-                       lambda a=addr: self._copy_text(a, f"Адрес {a}"),
-                       kind="quiet", size=7, padx=8, pady=3).pack(side="right",
-                                                                  padx=(0, 4), pady=6)
+                self._copy_button(row, addr, f"Адрес {addr}").pack(
+                    side="right", padx=(0, 4), pady=6)
             else:
                 Button(row, "Подключиться", lambda s=share: self._join_share(s),
                        kind="primary", size=8, padx=12, pady=3).pack(side="right",
@@ -949,9 +994,8 @@ class App:
                      font=(MONO, 9, "bold")).pack(side="left", padx=(12, 0))
             Button(row, "Отключиться", self.engine.stop_join, kind="soft", size=8,
                    padx=10, pady=3).pack(side="right", padx=(0, 8), pady=6)
-            Button(row, "Копировать", lambda a=addr: self._copy_text(a, f"Адрес {a}"),
-                   kind="quiet", size=7, padx=8, pady=3).pack(side="right",
-                                                              padx=(0, 4), pady=6)
+            self._copy_button(row, addr, f"Адрес {addr}").pack(
+                side="right", padx=(0, 4), pady=6)
 
         if not shares and not active:
             empty = tk.Frame(inner, bg=PANEL)
@@ -1022,15 +1066,25 @@ class App:
 
     # ------------------------------------------------------------------ события
     def _poll(self) -> None:
-        if self._closing:
+        if self._closing or self._polling:
             return
+        self._polling = True
         try:
-            while True:
-                event = self.engine.events.get_nowait()
-                self._handle_event(event)
-        except queue.Empty:
-            pass
-        self.root.after(60, self._poll)
+            self._process_tray_actions()
+            if self._closing:
+                return
+            try:
+                while True:
+                    event = self.engine.events.get_nowait()
+                    self._handle_event(event)
+                    if self._closing:
+                        return
+            except queue.Empty:
+                pass
+        finally:
+            self._polling = False
+        if not self._closing:
+            self.root.after(60, self._poll)
 
     def _handle_event(self, event) -> None:
         kind = event[0]
@@ -1067,9 +1121,16 @@ class App:
         elif kind == "status":
             self._update_status(event[1])
         elif kind == "lobby":
+            if event[1] is not None:
+                self._join_attempt = None
             self._on_lobby(event[1])
         elif kind == "lobby_error":
             message = str(event[1])
+            code = str(event[2]) if len(event) > 2 else ""
+            if code in ("password_required", "password_wrong") and self._join_attempt:
+                self._prompt_lobby_password(code, message)
+                return
+            self._join_attempt = None
             if self._welcome_error is not None:
                 self._set_welcome_error(message, RED)
             else:
@@ -1086,12 +1147,143 @@ class App:
             self._update_footer()
             messagebox.showwarning("Steam недоступен", str(event[1]), parent=self.root)
 
+    def _prompt_lobby_password(self, code: str, message: str) -> None:
+        attempt = self._join_attempt
+        if attempt is None:
+            return
+        subtitle = ("Это лобби закрыто паролем. Введите пароль, который сообщил хост."
+                    if code == "password_required" else
+                    "Неверный пароль. Попробуйте ещё раз или нажмите «Отмена».")
+        value = ask_password(
+            self.root,
+            "Пароль лобби",
+            subtitle,
+            ok_text="Войти",
+            allow_empty=False,
+            initial=str(attempt.get("password") or ""),
+            error=message,
+        )
+        if value is None:
+            self._join_attempt = None
+            if self._welcome_error is not None:
+                self._set_welcome_error("Вход отменён: нужно знать пароль лобби.", YELLOW)
+            return
+        attempt["password"] = value
+        label = attempt.get("code") or str(attempt.get("host_id") or "")
+        self._set_welcome_error(f"Подключаюсь к лобби {label}…", ACCENT_TEXT)
+        if attempt.get("kind") == "friend":
+            self.engine.join_lobby(
+                int(attempt.get("host_id") or 0),
+                code=str(attempt.get("code") or ""),
+                host_name=str(attempt.get("host_name") or ""),
+                password=value,
+            )
+        else:
+            self.engine.join_lobby_by_code(str(attempt.get("code") or ""), password=value)
+
+    # ------------------------------------------------------------------ трей
+    def _tray_icon_path(self) -> str:
+        candidates = (
+            Path(__file__).resolve().parent.parent / "build" / "sidelane.ico",
+            Path(getattr(sys, "_MEIPASS", ".")) / "sidelane.ico",
+        )
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    return str(cand)
+            except OSError:
+                pass
+        return ""
+
+    def _start_tray(self) -> bool:
+        if self._tray_icon is not None:
+            return True
+        try:
+            from .tray import TrayIcon
+
+            tray = TrayIcon(
+                self._tray_icon_path(),
+                lambda: self._tray_actions.put("show"),
+                lambda: self._tray_actions.put("quit"),
+            )
+            tray.start()
+            self._tray_icon = tray
+        except Exception:
+            self._tray_icon = None
+            return False
+        if not self._tray_notified:
+            self._tray_notified = True
+            self.root.after(450, self._notify_tray)
+        return True
+
+    def _notify_tray(self) -> None:
+        if self._closing or self._tray_icon is None:
+            return
+        if not self.root.winfo_viewable():
+            self._tray_icon.notify(
+                "Sidelane свёрнут в трей. Нажмите на значок, чтобы открыть окно.")
+
+    def _process_tray_actions(self) -> None:
+        while True:
+            try:
+                action = self._tray_actions.get_nowait()
+            except queue.Empty:
+                return
+            if action == "show":
+                self._restore_window()
+            elif action == "quit":
+                self._exit_app()
+                return
+
+    def _restore_window(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
     def _on_close(self) -> None:
+        if self._closing:
+            return
+        if self._start_tray():
+            self._hide_to_tray()
+        else:
+            self._exit_app()
+
+    def _hide_to_tray(self) -> None:
+        dlg = self.friends_dialog
+        if dlg is not None:
+            try:
+                dlg._close()
+            except tk.TclError:
+                self.friends_dialog = None
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
+
+    def _exit_app(self) -> None:
+        if self._closing:
+            return
         self._closing = True
+        tray = self._tray_icon
+        self._tray_icon = None
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
         try:
             self.engine.shutdown()
         finally:
-            self.root.after(150, self.root.destroy)
+            try:
+                self.root.after(150, self.root.destroy)
+            except tk.TclError:
+                pass
 
 
 def main(appid: int = 480) -> int:

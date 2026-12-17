@@ -6,8 +6,9 @@
     * создатель открывает P2P listen-сокет на LOBBY_VPORT и публикует код лобби;
     * участники подключаются к создателю по SteamID (код лобби = base36 от accountid)
       и обмениваются JSON-сообщениями: состав лобби, чат, список раздач;
-    * rich presence = ``2|<код>|<host_id>|<h|m>|<имя хоста>|<раздачи>``,
-      поэтому друзья видят лобби в списке «Войти по другу».
+    * rich presence = ``3|<код>|<host_id>|<h|m>|<имя хоста>|<пароль 0/1>|<раздачи>``,
+      поэтому друзья видят лобби в списке «Войти по другу» (сам пароль в presence не попадает);
+    * у лобби может быть пароль: хост задаёт его при создании, гость присылает в ``hello``.
 
 Раздача портов (создатель, можно несколько сразу):
     на каждый порт создаётся свой P2P listen-сокет (виртуальный порт),
@@ -20,6 +21,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import queue
 import socket
@@ -176,28 +179,41 @@ def parse_presence(raw: str) -> dict | None:
         name = parts[1] if len(parts) > 1 else ""
         return {"name": name, "shares": _parse_shares(parts[2] if len(parts) > 2 else ""),
                 "lobby": None}
-    if raw.startswith("2|"):
+    if raw.startswith("3|"):
+        parts = raw.split("|", 6)
+        if len(parts) < 7:
+            return None
+        _ver, code, host_raw, role, host_name, locked_raw, shares_raw = parts
+        locked = locked_raw == "1"
+    elif raw.startswith("2|"):
         parts = raw.split("|", 5)
         if len(parts) < 6:
             return None
         _ver, code, host_raw, role, host_name, shares_raw = parts
-        if not code:
-            return None
-        try:
-            host_id = int(host_raw)
-        except ValueError:
-            return None
-        return {
-            "name": host_name,
-            "shares": _parse_shares(shares_raw),
-            "lobby": {
-                "code": code,
-                "host_id": host_id,
-                "host_name": host_name,
-                "role": role or "m",
-            },
-        }
-    return None
+        locked = False
+    else:
+        return None
+    if not code:
+        return None
+    try:
+        host_id = int(host_raw)
+    except ValueError:
+        return None
+    return {
+        "name": host_name,
+        "shares": _parse_shares(shares_raw),
+        "lobby": {
+            "code": code,
+            "host_id": host_id,
+            "host_name": host_name,
+            "role": role or "m",
+            "locked": locked,
+        },
+    }
+
+
+def _password_digest(value: str) -> bytes:
+    return hashlib.sha256(str(value or "").encode("utf-8")).digest()
 
 
 class SidelaneEngine(threading.Thread):
@@ -289,18 +305,19 @@ class SidelaneEngine(threading.Thread):
     def refresh_presence(self) -> None:
         self.cmd("presence")
 
-    def create_lobby(self) -> None:
-        self.cmd("lobby_create")
+    def create_lobby(self, password: str = "") -> None:
+        self.cmd("lobby_create", password=str(password or ""))
 
     def leave_lobby(self) -> None:
         self.cmd("lobby_leave")
 
-    def join_lobby(self, host_id: int, code: str = "", host_name: str = "") -> None:
+    def join_lobby(self, host_id: int, code: str = "", host_name: str = "",
+                   password: str = "") -> None:
         self.cmd("lobby_join", host_id=int(host_id or 0), code=str(code or ""),
-                 host_name=str(host_name or ""))
+                 host_name=str(host_name or ""), password=str(password or ""))
 
-    def join_lobby_by_code(self, code: str) -> None:
-        self.cmd("lobby_join_code", code=str(code or ""))
+    def join_lobby_by_code(self, code: str, password: str = "") -> None:
+        self.cmd("lobby_join_code", code=str(code or ""), password=str(password or ""))
 
     def lobby_chat(self, text: str) -> None:
         self.cmd("lobby_chat", text=str(text or ""))
@@ -380,7 +397,7 @@ class SidelaneEngine(threading.Thread):
                     self._last_presence_read = 0.0
                     self._last_presence = 0.0
                 elif name == "lobby_create":
-                    self._create_lobby()
+                    self._create_lobby(str(kwargs.get("password") or ""))
                 elif name == "lobby_leave":
                     self._leave_lobby()
                 elif name == "lobby_join":
@@ -411,6 +428,7 @@ class SidelaneEngine(threading.Thread):
             "host_id": self.lobby["host_id"],
             "host_name": self.lobby["host_name"],
             "is_host": bool(self.lobby.get("is_host")),
+            "locked": bool(self.lobby.get("password_hash") or self.lobby.get("locked")),
             "members": [dict(m) for m in self.lobby.get("members", [])],
             "shares": [dict(s) for s in self.lobby.get("shares", [])],
             "messages": [dict(m) for m in self.lobby.get("messages", [])],
@@ -421,11 +439,11 @@ class SidelaneEngine(threading.Thread):
     def _emit_lobby(self) -> None:
         self.events.put(("lobby", self._public_lobby()))
 
-    def _lobby_error(self, message: str) -> None:
+    def _lobby_error(self, message: str, code: str = "") -> None:
         self.log("error", message)
-        self.events.put(("lobby_error", message))
+        self.events.put(("lobby_error", message, code))
 
-    def _create_lobby(self) -> None:
+    def _create_lobby(self, password: str = "") -> None:
         if self.lobby is not None:
             return
         if self.transport != "p2p":
@@ -440,6 +458,7 @@ class SidelaneEngine(threading.Thread):
         except SteamError as exc:
             self._lobby_error(f"Не удалось открыть лобби: {exc}")
             return
+        password = _clean_text(password, 64)
         self.lobby_listen_handle = handle
         self._banned.clear()
         self._chat_seq = 0
@@ -448,12 +467,13 @@ class SidelaneEngine(threading.Thread):
             "host_id": self.net.my_steamid,
             "host_name": self.net.my_name,
             "is_host": True,
+            "password_hash": _password_digest(password) if password else b"",
             "members": [{"id": self.net.my_steamid, "name": self.net.my_name, "host": True}],
             "shares": [],
             "messages": [],
         }
-        self.log("ok", "Лобби создано")
-        self._add_system_message("Лобби создано")
+        self.log("ok", "Лобби создано" + (" (под паролем)" if password else ""))
+        self._add_system_message("Лобби создано" + (" — вход по паролю" if password else ""))
         self._sync_lobby(broadcast=False)
         self._publish_status(force=True)
 
@@ -687,6 +707,23 @@ class SidelaneEngine(threading.Thread):
                 self._send_lobby(conn, {"type": "error", "message": "Вы забанены в этом лобби"})
                 self._lobby_close_soon(conn)
                 return
+            expected = self.lobby.get("password_hash") or b""
+            if expected:
+                given = str(msg.get("password") or "")
+                if not given:
+                    self._send_lobby(conn, {
+                        "type": "error", "code": "password_required",
+                        "message": "Это лобби закрыто паролем",
+                    })
+                    self._lobby_close_soon(conn)
+                    return
+                if not hmac.compare_digest(_password_digest(given), expected):
+                    self._send_lobby(conn, {
+                        "type": "error", "code": "password_wrong",
+                        "message": "Неверный пароль лобби",
+                    })
+                    self._lobby_close_soon(conn)
+                    return
             members = self.lobby["members"]
             if len(members) >= LOBBY_MAX and all(m["id"] != sid for m in members):
                 self._send_lobby(conn, {"type": "error",
@@ -740,6 +777,7 @@ class SidelaneEngine(threading.Thread):
                 "host_id": int(lobby.get("host_id") or 0),
                 "host_name": str(lobby.get("host_name") or ""),
                 "is_host": False,
+                "locked": bool(lobby.get("locked")),
                 "members": [dict(m) for m in lobby.get("members", []) if isinstance(m, dict)],
                 "shares": [dict(s) for s in lobby.get("shares", []) if isinstance(s, dict)],
                 "messages": [dict(m) for m in lobby.get("messages", []) if isinstance(m, dict)],
@@ -754,7 +792,7 @@ class SidelaneEngine(threading.Thread):
             self._emit_lobby()
         elif kind == "error":
             message = str(msg.get("message") or "Хост отклонил вход")
-            self._lobby_error(message)
+            self._lobby_error(message, str(msg.get("code") or ""))
             self._close_lobby_conn(conn, "ошибка лобби")
             self._clear_lobby_local()
         elif kind == "kicked":
@@ -833,6 +871,7 @@ class SidelaneEngine(threading.Thread):
             "host_id": host_id,
             "code": code,
             "host_name": str(kwargs.get("host_name") or ""),
+            "password": str(kwargs.get("password") or ""),
             "relay_warned": False,
             "created": time.monotonic(),
         }
@@ -844,7 +883,10 @@ class SidelaneEngine(threading.Thread):
         if not host_id:
             self._lobby_error("Код лобби — 6–7 латинских букв и цифр, например ABC123.")
             return
-        self._start_join_lobby({"host_id": host_id, "code": code})
+        self._start_join_lobby({
+            "host_id": host_id, "code": code,
+            "password": str(kwargs.get("password") or ""),
+        })
 
     def _relay_gate(self, cfg: dict) -> bool:
         """Можно ли уже пробовать P2P-подключение.
@@ -890,6 +932,7 @@ class SidelaneEngine(threading.Thread):
         }
         self._send_lobby(conn, {
             "type": "hello", "code": cfg["code"],
+            "password": cfg.get("password") or "",
             "steamid": self.net.my_steamid, "name": self.net.my_name,
         })
         self.log("info", f"Подключаюсь к лобби {cfg['code'] or cfg['host_id']}…")
@@ -907,6 +950,7 @@ class SidelaneEngine(threading.Thread):
             for conn, info in list(self.lobby_conns.items()):
                 if info.get("joined"):
                     self._send_lobby(conn, {"type": "lobby_closed"})
+                    info["joined"] = False
                     self._lobby_close_soon(conn)
                 else:
                     self._close_lobby_conn(conn, "lobby closed")
@@ -951,6 +995,7 @@ class SidelaneEngine(threading.Thread):
         for conn, info in list(self.lobby_conns.items()):
             if int(info.get("peer") or 0) == steamid:
                 self._send_lobby(conn, {"type": "kicked", "banned": ban})
+                info["joined"] = False
                 self._lobby_close_soon(conn)
         before = len(self.lobby["members"])
         self.lobby["members"] = [m for m in self.lobby["members"] if m["id"] != steamid]
@@ -1531,7 +1576,9 @@ class SidelaneEngine(threading.Thread):
                     title = _clean_text(share.title, 40)
                     items.append(f"{share.proto}:{share.port}:{title}:{share.virtual_port}")
             host_name = _clean_text(lobby.get("host_name") or self.net.my_name, 40)
-            value = f"2|{lobby['code']}|{lobby['host_id']}|{role}|{host_name}|{';'.join(items)}"
+            locked = "1" if (lobby.get("password_hash") or lobby.get("locked")) else "0"
+            value = (f"3|{lobby['code']}|{lobby['host_id']}|{role}|{host_name}|"
+                     f"{locked}|{';'.join(items)}")
             return value[:PRESENCE_LIMIT]
         items = []
         for share in self.shares.values():
