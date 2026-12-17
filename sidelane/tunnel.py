@@ -1,0 +1,1699 @@
+"""Движок Sidelane: лобби, локальные TCP/UDP-порты  <->  P2P-соединения Steam.
+
+Один поток владеет Steam API и всеми сокетами, всё неблокирующее.
+
+Лобби:
+    * создатель открывает P2P listen-сокет на LOBBY_VPORT и публикует код лобби;
+    * участники подключаются к создателю по SteamID (код лобби = base36 от accountid)
+      и обмениваются JSON-сообщениями: состав лобби, чат, список раздач;
+    * rich presence = ``2|<код>|<host_id>|<h|m>|<имя хоста>|<раздачи>``,
+      поэтому друзья видят лобби в списке «Войти по другу».
+
+Раздача портов (создатель, можно несколько сразу):
+    на каждый порт создаётся свой P2P listen-сокет (виртуальный порт),
+    на каждое входящее соединение открывается локальный сокет к серверу игры.
+
+Приём (участник, один друг за раз):
+    слушаем 127.0.0.1:<свободный порт>, на каждого локального клиента
+    открываем P2P-соединение с хостом.
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import socket
+import threading
+import time
+from dataclasses import dataclass, field
+
+from .ports import find_free_port, game_name
+from .steamnet import (
+    CONN_CONNECTED,
+    CONN_INVALID,
+    SEND_RELIABLE,
+    SEND_RELIABLE_NO_NAGLE,
+    SEND_UNRELIABLE_NO_DELAY,
+    SteamError,
+    SteamNet,
+    TERMINAL_STATES,
+    describe_end,
+)
+
+CHUNK = 32 * 1024
+MAX_BUFFER = 4 * 1024 * 1024
+PENDING_CAP = 512 * 1024
+UDP_IDLE_TIMEOUT = 180.0
+UDP_MAX_DGRAMS = 128
+PRESENCE_EVERY = 18.0
+PRESENCE_READ_EVERY = 12.0
+FRIENDS_EVERY = 20.0
+RELAY_WAIT_LIMIT = 10.0
+
+LOBBY_VPORT = 10000
+LOBBY_MAX = 8
+PRESENCE_LIMIT = 240
+STEAMID_BASE = 76561197960265728
+_B36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+@dataclass
+class Share:
+    key: str
+    proto: str
+    port: int
+    virtual_port: int
+    listen_handle: int
+    friends_only: bool = True
+    up: int = 0
+    down: int = 0
+
+    @property
+    def title(self) -> str:
+        return game_name(self.proto, self.port) or f"{self.proto.upper()}-порт {self.port}"
+
+
+@dataclass
+class Join:
+    proto: str
+    port: int
+    local_port: int
+    friend: int
+    virtual_port: int
+    listener: socket.socket
+    ip_target: tuple | None = None
+    up: int = 0
+    down: int = 0
+
+
+@dataclass
+class Link:
+    conn: int
+    sock: socket.socket
+    proto: str
+    peer: int = 0
+    addr: tuple | None = None
+    owns_sock: bool = True
+    ready: bool = False
+    closed: bool = False
+    local_eof: bool = False
+    check_friend: bool = False
+    share_key: str | None = None
+    join: bool = False
+    to_local: bytearray = field(default_factory=bytearray)
+    to_steam: bytearray = field(default_factory=bytearray)
+    dgrams: list[bytes] = field(default_factory=list)
+    up: int = 0
+    down: int = 0
+    last_active: float = field(default_factory=time.monotonic)
+
+
+# ------------------------------------------------------------------ утилиты
+def _clean_text(text: object, limit: int = 64) -> str:
+    value = str(text or "")
+    value = "".join(ch for ch in value if ch not in "|;:\r\n\t")
+    return value.strip()[:limit]
+
+
+def _clean_chat(text: object, limit: int = 500) -> str:
+    value = str(text or "").replace("\r", "")
+    value = "".join(ch for ch in value if ch == "\n" or ch == "\t" or ord(ch) >= 32)
+    return value.strip()[:limit]
+
+
+def lobby_code_for(steamid: int) -> str:
+    account = int(steamid) - STEAMID_BASE
+    if not 0 < account <= 0xFFFFFFFF:
+        return ""
+    out = []
+    while account:
+        account, rem = divmod(account, 36)
+        out.append(_B36[rem])
+    return "".join(reversed(out))
+
+
+def steamid_from_code(code: str) -> int:
+    text = "".join(ch for ch in str(code or "").upper() if ch.isalnum())
+    if not text or any(ch not in _B36 for ch in text):
+        return 0
+    value = 0
+    for ch in text:
+        value = value * 36 + _B36.index(ch)
+    if not 0 < value <= 0xFFFFFFFF:
+        return 0
+    return STEAMID_BASE + value
+
+
+def _parse_shares(raw: str) -> list[dict]:
+    shares: list[dict] = []
+    for chunk in (raw or "").split(";"):
+        bits = chunk.split(":")
+        if len(bits) < 2 or bits[0] not in ("tcp", "udp"):
+            continue
+        try:
+            port = int(bits[1])
+            vport = int(bits[3]) if len(bits) > 3 and bits[3] else 0
+        except ValueError:
+            continue
+        if not 0 < port < 65536:
+            continue
+        title = bits[2] if len(bits) > 2 and bits[2] else ""
+        shares.append({
+            "proto": bits[0],
+            "port": port,
+            "name": title or game_name(bits[0], port) or f"{bits[0].upper()} {port}",
+            "virtual_port": vport,
+        })
+    return shares
+
+
+def parse_presence(raw: str) -> dict | None:
+    """Разобрать строку presence. None — это не наш клиент."""
+    if not raw:
+        return None
+    if raw.startswith("1|"):
+        parts = raw.split("|", 2)
+        name = parts[1] if len(parts) > 1 else ""
+        return {"name": name, "shares": _parse_shares(parts[2] if len(parts) > 2 else ""),
+                "lobby": None}
+    if raw.startswith("2|"):
+        parts = raw.split("|", 5)
+        if len(parts) < 6:
+            return None
+        _ver, code, host_raw, role, host_name, shares_raw = parts
+        if not code:
+            return None
+        try:
+            host_id = int(host_raw)
+        except ValueError:
+            return None
+        return {
+            "name": host_name,
+            "shares": _parse_shares(shares_raw),
+            "lobby": {
+                "code": code,
+                "host_id": host_id,
+                "host_name": host_name,
+                "role": role or "m",
+            },
+        }
+    return None
+
+
+class SidelaneEngine(threading.Thread):
+    """Поток-движок. Общается с UI через очереди cmds / events."""
+
+    def __init__(self, appid: int = 480, transport: str = "p2p") -> None:
+        super().__init__(daemon=True, name="sidelane-engine")
+        self.appid = appid
+        self.transport = transport
+        self.cmds: queue.Queue = queue.Queue()
+        self.events: queue.Queue = queue.Queue()
+
+        self.net: SteamNet | None = None
+        self.shares: dict[str, Share] = {}
+        self.share_by_handle: dict[int, str] = {}
+        self.join: Join | None = None
+        self.pending_join: dict | None = None
+        self.links: dict[int, Link] = {}
+        self.by_addr: dict[tuple, Link] = {}
+
+        # лобби
+        self.lobby: dict | None = None
+        self.lobby_listen_handle: int | None = None
+        self.lobby_conns: dict[int, dict] = {}
+        self._pending_lobby_join: dict | None = None
+        self._banned: set[int] = set()
+        self._chat_seq = 0
+        self._lobby_stats_at = 0.0
+        self._lobby_ping_at = 0.0
+        self.peer_up: dict[int, int] = {}
+        self.peer_down: dict[int, int] = {}
+
+        self._stop = threading.Event()
+        self._last_status = 0.0
+        self._last_friends = 0.0
+        self._friends_pending = False
+        self._friends: list[dict] = []
+        self._last_presence = 0.0
+        self._presence_value = ""
+        self._last_presence_read = 0.0
+        self._presence_busy = False
+        self._presence: dict[int, dict] = {}
+        self._presence_sent: dict | None = None
+        self._avatars: dict[int, tuple[int, int, bytes]] = {}
+        self._relay_warned = False
+        self._vport_seq = 0
+
+        self.total_up = 0
+        self.total_down = 0
+        self.join_up = 0
+        self.join_down = 0
+
+    # ------------------------------------------------------------- публичный API
+    def cmd(self, name: str, **kwargs) -> None:
+        self.cmds.put((name, kwargs))
+
+    def log(self, level: str, text: str) -> None:
+        self.events.put(("log", level, text))
+
+    # совместимость с консольным режимом
+    def start_host(self, proto: str, port: int, virtual_port: int = 0,
+                   friends_only: bool = True, ip_listen: tuple | None = None) -> None:
+        self.add_share(proto, port, friends_only=friends_only, ip_listen=ip_listen)
+
+    def start_join(self, friend_steamid: int, proto: str, port: int, virtual_port: int = 0,
+                   ip_target: tuple | None = None, bind: str = "127.0.0.1",
+                   local_port: int = 0) -> None:
+        self.cmd("join", friend=friend_steamid, proto=proto, port=port,
+                 virtual_port=virtual_port, ip_target=ip_target, bind=bind,
+                 local_port=local_port)
+
+    def add_share(self, proto: str, port: int, friends_only: bool = True,
+                  ip_listen: tuple | None = None, announce: bool = True) -> None:
+        self.cmd("share", proto=proto, port=port, friends_only=friends_only,
+                 ip_listen=ip_listen, announce=announce)
+
+    def remove_share(self, key: str) -> None:
+        self.cmd("unshare", key=key)
+
+    def stop_join(self) -> None:
+        self.cmd("stop_join")
+
+    def stop_tunnel(self) -> None:
+        self.cmd("stop_all")
+
+    def refresh_friends(self) -> None:
+        self.cmd("friends")
+
+    def refresh_presence(self) -> None:
+        self.cmd("presence")
+
+    def create_lobby(self) -> None:
+        self.cmd("lobby_create")
+
+    def leave_lobby(self) -> None:
+        self.cmd("lobby_leave")
+
+    def join_lobby(self, host_id: int, code: str = "", host_name: str = "") -> None:
+        self.cmd("lobby_join", host_id=int(host_id or 0), code=str(code or ""),
+                 host_name=str(host_name or ""))
+
+    def join_lobby_by_code(self, code: str) -> None:
+        self.cmd("lobby_join_code", code=str(code or ""))
+
+    def lobby_chat(self, text: str) -> None:
+        self.cmd("lobby_chat", text=str(text or ""))
+
+    def lobby_kick(self, steamid: int, ban: bool = False) -> None:
+        self.cmd("lobby_kick", steamid=int(steamid or 0), ban=bool(ban))
+
+    def shutdown(self) -> None:
+        self.cmd("shutdown")
+
+    # ------------------------------------------------------------------ поток
+    def run(self) -> None:
+        try:
+            self.net = SteamNet(appid=self.appid)
+            self.net.init()
+        except SteamError as exc:
+            self.events.put(("fatal", str(exc)))
+            return
+        except Exception as exc:  # noqa: BLE001
+            self.events.put(("fatal", f"Не удалось инициализировать Steam: {exc}"))
+            return
+
+        self.events.put((
+            "ready",
+            {
+                "steamid": self.net.my_steamid,
+                "name": self.net.my_name,
+                "appid": self.appid,
+                "relay": self.net.relay_status(),
+                "code": lobby_code_for(self.net.my_steamid),
+            },
+        ))
+        try:
+            while not self._stop.is_set():
+                self.net.poll()
+                self._drain_commands()
+                self._activate_pending_join()
+                self._activate_pending_lobby()
+                self._step()
+                self._maybe_refresh_friends()
+                self._maybe_publish_presence()
+                self._read_friend_presence()
+                self._publish_status()
+                time.sleep(0.004)
+        except Exception as exc:  # noqa: BLE001
+            self.events.put(("log", "error", f"Движок упал: {exc}"))
+        finally:
+            self._teardown_all()
+            try:
+                if self.net:
+                    self.net.clear_presence()
+                    self.net.shutdown()
+            except Exception:
+                pass
+
+    def _drain_commands(self) -> None:
+        while True:
+            try:
+                name, kwargs = self.cmds.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                if name == "share":
+                    self._start_share(kwargs)
+                elif name == "unshare":
+                    self._stop_share(str(kwargs.get("key", "")))
+                elif name == "join":
+                    self._start_join(kwargs)
+                elif name == "stop_join":
+                    self._stop_join()
+                elif name == "stop_all":
+                    self._teardown_all()
+                    self.events.put(("stopped", "остановлено вручную"))
+                elif name == "friends":
+                    self._friends_pending = True
+                elif name == "presence":
+                    self._last_presence_read = 0.0
+                    self._last_presence = 0.0
+                elif name == "lobby_create":
+                    self._create_lobby()
+                elif name == "lobby_leave":
+                    self._leave_lobby()
+                elif name == "lobby_join":
+                    self._start_join_lobby(kwargs)
+                elif name == "lobby_join_code":
+                    self._start_join_lobby_code(kwargs)
+                elif name == "lobby_chat":
+                    self._lobby_chat(str(kwargs.get("text", "")))
+                elif name == "lobby_kick":
+                    self._lobby_kick(int(kwargs.get("steamid") or 0),
+                                     bool(kwargs.get("ban")))
+                elif name == "shutdown":
+                    self._stop.set()
+                    self.events.put(("stopped", "выход"))
+            except SteamError as exc:
+                self.events.put(("log", "error", str(exc)))
+                key = str(kwargs.get("key", ""))
+                if key:
+                    self._stop_share(key, quiet=True)
+                self.events.put(("stopped", str(exc)))
+
+    # ------------------------------------------------------------------ лобби
+    def _public_lobby(self) -> dict | None:
+        if not self.lobby:
+            return None
+        return {
+            "code": self.lobby["code"],
+            "host_id": self.lobby["host_id"],
+            "host_name": self.lobby["host_name"],
+            "is_host": bool(self.lobby.get("is_host")),
+            "members": [dict(m) for m in self.lobby.get("members", [])],
+            "shares": [dict(s) for s in self.lobby.get("shares", [])],
+            "messages": [dict(m) for m in self.lobby.get("messages", [])],
+            "host_ping": int(self.lobby.get("host_ping") or 0),
+            "max": LOBBY_MAX,
+        }
+
+    def _emit_lobby(self) -> None:
+        self.events.put(("lobby", self._public_lobby()))
+
+    def _lobby_error(self, message: str) -> None:
+        self.log("error", message)
+        self.events.put(("lobby_error", message))
+
+    def _create_lobby(self) -> None:
+        if self.lobby is not None:
+            return
+        if self.transport != "p2p":
+            self._lobby_error("Лобби доступно только через Steam.")
+            return
+        code = lobby_code_for(self.net.my_steamid)
+        if not code:
+            self._lobby_error("Не удалось получить код лобби.")
+            return
+        try:
+            handle = self.net.listen_p2p(LOBBY_VPORT)
+        except SteamError as exc:
+            self._lobby_error(f"Не удалось открыть лобби: {exc}")
+            return
+        self.lobby_listen_handle = handle
+        self._banned.clear()
+        self._chat_seq = 0
+        self.lobby = {
+            "code": code,
+            "host_id": self.net.my_steamid,
+            "host_name": self.net.my_name,
+            "is_host": True,
+            "members": [{"id": self.net.my_steamid, "name": self.net.my_name, "host": True}],
+            "shares": [],
+            "messages": [],
+        }
+        self.log("ok", "Лобби создано")
+        self._add_system_message("Лобби создано")
+        self._sync_lobby(broadcast=False)
+        self._publish_status(force=True)
+
+    def _member_stats(self, sid: int) -> dict:
+        """Сводка по участнику для панели Members (байты, соединения, пинг)."""
+        active = [link for link in self.links.values() if not link.closed]
+        if self.net is not None and sid == self.net.my_steamid:
+            up = self.total_up + sum(link.up for link in active)
+            down = self.total_down + sum(link.down for link in active)
+            conns = len(active)
+        else:
+            mine = [link for link in active if link.peer == sid]
+            up = self.peer_up.get(sid, 0) + sum(link.up for link in mine)
+            down = self.peer_down.get(sid, 0) + sum(link.down for link in mine)
+            conns = len(mine)
+        ping = 0
+        if self.lobby:
+            for m in self.lobby.get("members", []):
+                if int(m.get("id") or 0) == sid:
+                    ping = int(m.get("ping") or 0)
+                    break
+        return {"up": up, "down": down, "conns": conns, "ping": ping}
+
+    def _enrich_lobby_members(self) -> None:
+        if not self.lobby or not self.lobby.get("is_host"):
+            return
+        for m in self.lobby.get("members", []):
+            m.update(self._member_stats(int(m.get("id") or 0)))
+
+    def _sync_lobby(self, broadcast: bool = True) -> None:
+        if not self.lobby or not self.lobby.get("is_host"):
+            self._emit_lobby()
+            return
+        self.lobby["shares"] = [
+            {
+                "key": share.key,
+                "proto": share.proto,
+                "port": share.port,
+                "name": share.title,
+                "virtual_port": share.virtual_port,
+            }
+            for share in self.shares.values()
+        ]
+        self._enrich_lobby_members()
+        if broadcast:
+            self._broadcast_lobby()
+        self._emit_lobby()
+        self._publish_presence(force=True)
+
+    def _push_lobby_stats(self) -> None:
+        """Разослать участникам свежие счётчики (без перепубликации presence)."""
+        if not self.lobby or not self.lobby.get("is_host"):
+            return
+        self._enrich_lobby_members()
+        if any(info.get("joined") for info in self.lobby_conns.values()):
+            self._broadcast_lobby()
+        self._emit_lobby()
+
+    def _lobby_heartbeat(self, now: float) -> None:
+        if not self.lobby:
+            return
+        if self.lobby.get("is_host"):
+            if now - self._lobby_ping_at >= 2.0:
+                self._lobby_ping_at = now
+                stamp = int(time.time() * 1000)
+                for conn, info in list(self.lobby_conns.items()):
+                    if info.get("joined") and self.net.state(conn) == CONN_CONNECTED:
+                        self._send_lobby(conn, {"type": "ping", "t": stamp})
+            if now - self._lobby_stats_at >= 1.0:
+                self._lobby_stats_at = now
+                self._push_lobby_stats()
+        else:
+            if now - self._lobby_ping_at >= 2.0:
+                self._lobby_ping_at = now
+                stamp = int(time.time() * 1000)
+                for conn, info in list(self.lobby_conns.items()):
+                    if info.get("joined") and self.net.state(conn) == CONN_CONNECTED:
+                        self._send_lobby(conn, {"type": "ping", "t": stamp})
+
+    def _broadcast_lobby(self, exclude: int | None = None) -> None:
+        if not self.lobby or not self.lobby.get("is_host"):
+            return
+        payload = {"type": "state", "lobby": self._public_lobby()}
+        for conn, info in list(self.lobby_conns.items()):
+            if conn == exclude or not info.get("joined"):
+                continue
+            self._send_lobby(conn, payload)
+
+    def _send_lobby(self, conn: int, obj: dict) -> None:
+        info = self.lobby_conns.get(conn)
+        if info is None:
+            return
+        try:
+            data = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        except (TypeError, ValueError):
+            return
+        info["out"] += data
+        self._flush_lobby(conn)
+
+    def _flush_lobby(self, conn: int) -> None:
+        info = self.lobby_conns.get(conn)
+        if not info or not info["out"]:
+            return
+        if self.net.state(conn) != CONN_CONNECTED:
+            return
+        out = info["out"]
+        while out:
+            chunk = bytes(out[:8192])
+            code = self.net.send(conn, chunk, SEND_RELIABLE_NO_NAGLE)
+            if code == 25:
+                break
+            if code != 1:
+                self._close_lobby_conn(conn, "не удалось отправить")
+                return
+            del out[:len(chunk)]
+
+    def _close_lobby_conn(self, conn: int, reason: str = "", linger: bool = True) -> None:
+        info = self.lobby_conns.pop(conn, None)
+        if info is None:
+            return
+        try:
+            self.net.close(conn, linger=linger)
+        except Exception:
+            pass
+
+    def _lobby_close_soon(self, conn: int) -> None:
+        """Закрыть соединение чуть позже: надёжная доставка последнего сообщения
+        (kicked / lobby_closed / error) важнее, чем пара миллисекунд."""
+        info = self.lobby_conns.get(conn)
+        if info is None or info.get("close_at") is not None:
+            return
+        info["close_at"] = time.monotonic() + 0.75
+
+    def _drain_lobby_inbox(self, conn: int, info: dict) -> None:
+        try:
+            messages = self.net.receive(conn)
+        except Exception:
+            messages = None
+        if messages is None:
+            return
+        for raw in messages:
+            info["buf"] += raw
+            if len(info["buf"]) > 256 * 1024:
+                self._close_lobby_conn(conn, "слишком много данных")
+                return
+            while True:
+                pos = info["buf"].find(b"\n")
+                if pos < 0:
+                    break
+                line = bytes(info["buf"][:pos])
+                del info["buf"][:pos + 1]
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    self._handle_lobby_message(conn, obj)
+                if conn not in self.lobby_conns:
+                    return
+
+    def _on_lobby_incoming(self, conn: int, peer: int) -> None:
+        if not self.lobby or not self.lobby.get("is_host"):
+            self.net.close(conn, linger=False)
+            return
+        self.lobby_conns[conn] = {
+            "role": "host", "peer": int(peer), "name": "", "buf": bytearray(),
+            "out": bytearray(), "joined": False, "created": time.monotonic(),
+        }
+
+    def _step_lobby(self) -> None:
+        now = time.monotonic()
+        for conn, info in list(self.lobby_conns.items()):
+            if conn not in self.lobby_conns:
+                continue
+            state = self.net.state(conn)
+            if state == CONN_INVALID or state in TERMINAL_STATES:
+                # сначала дочитываем то, что успело прийти (kicked / lobby_closed / error)
+                self._drain_lobby_inbox(conn, info)
+                if conn in self.lobby_conns:
+                    self._on_lobby_closed(conn, 0)
+                continue
+            if state != CONN_CONNECTED:
+                if (info["role"] == "member" and not info.get("joined")
+                        and now - info.get("created", now) > 15.0):
+                    self._close_lobby_conn(conn, "timeout")
+                    if self._pending_lobby_join is None and self.lobby is None:
+                        self._lobby_error("Хост лобби не отвечает")
+                continue
+            self._flush_lobby(conn)
+            if conn not in self.lobby_conns:
+                continue
+            self._drain_lobby_inbox(conn, info)
+            if conn not in self.lobby_conns:
+                continue
+            close_at = info.get("close_at")
+            if close_at is not None and now >= close_at:
+                self._close_lobby_conn(conn, "")
+        self._lobby_heartbeat(now)
+
+    def _handle_lobby_message(self, conn: int, msg: dict) -> None:
+        info = self.lobby_conns.get(conn)
+        if info is None:
+            return
+        kind = str(msg.get("type", ""))
+        if info["role"] == "host":
+            self._handle_lobby_host_msg(conn, info, kind, msg)
+        else:
+            self._handle_lobby_member_msg(conn, info, kind, msg)
+
+    def _handle_lobby_host_msg(self, conn: int, info: dict, kind: str, msg: dict) -> None:
+        if not self.lobby or not self.lobby.get("is_host"):
+            return
+        if kind == "hello":
+            if info.get("joined"):
+                return
+            peer = int(info.get("peer") or 0)
+            sid = int(msg.get("steamid") or peer or 0)
+            if peer and sid and peer != sid:
+                self._send_lobby(conn, {"type": "error", "message": "Неверный SteamID"})
+                self._lobby_close_soon(conn)
+                return
+            sid = sid or peer
+            code = str(msg.get("code") or "").strip().upper()
+            if code and code != self.lobby["code"]:
+                self._send_lobby(conn, {"type": "error", "message": "Неверный код лобби"})
+                self._lobby_close_soon(conn)
+                return
+            if sid in self._banned:
+                self._send_lobby(conn, {"type": "error", "message": "Вы забанены в этом лобби"})
+                self._lobby_close_soon(conn)
+                return
+            members = self.lobby["members"]
+            if len(members) >= LOBBY_MAX and all(m["id"] != sid for m in members):
+                self._send_lobby(conn, {"type": "error",
+                                        "message": f"Лобби заполнено (максимум {LOBBY_MAX})"})
+                self._lobby_close_soon(conn)
+                return
+            name = _clean_text(msg.get("name") or self.net.name_of(sid), 40)
+            if not any(m["id"] == sid for m in members):
+                members.append({"id": sid, "name": name, "host": False})
+            info["joined"] = True
+            info["name"] = name
+            self.log("ok", f"{name} вошёл в лобби")
+            self._add_system_message(f"{name} вошёл в лобби")
+            self._sync_lobby()
+        elif kind == "chat":
+            if not info.get("joined"):
+                return
+            text = _clean_chat(msg.get("text"), 500)
+            if text:
+                self._add_chat_message(int(info.get("peer") or 0),
+                                       info.get("name") or self.net.name_of(info.get("peer") or 0),
+                                       text)
+                self._sync_lobby()
+        elif kind == "leave":
+            self._on_lobby_closed(conn, 0)
+        elif kind == "ping":
+            self._send_lobby(conn, {"type": "pong", "t": msg.get("t")})
+        elif kind == "pong":
+            try:
+                rtt = int(time.time() * 1000) - int(msg.get("t") or 0)
+            except (TypeError, ValueError):
+                return
+            if 0 <= rtt < 60000:
+                sid = int(info.get("peer") or 0)
+                changed = False
+                for m in self.lobby.get("members", []):
+                    if int(m.get("id") or 0) == sid and int(m.get("ping") or 0) != rtt:
+                        m["ping"] = rtt
+                        changed = True
+                        break
+                if changed:
+                    self._push_lobby_stats()
+
+    def _handle_lobby_member_msg(self, conn: int, info: dict, kind: str, msg: dict) -> None:
+        if kind == "state":
+            lobby = msg.get("lobby")
+            if not isinstance(lobby, dict):
+                return
+            new = {
+                "code": str(lobby.get("code") or ""),
+                "host_id": int(lobby.get("host_id") or 0),
+                "host_name": str(lobby.get("host_name") or ""),
+                "is_host": False,
+                "members": [dict(m) for m in lobby.get("members", []) if isinstance(m, dict)],
+                "shares": [dict(s) for s in lobby.get("shares", []) if isinstance(s, dict)],
+                "messages": [dict(m) for m in lobby.get("messages", []) if isinstance(m, dict)],
+                "host_ping": int((self.lobby or {}).get("host_ping") or 0),
+            }
+            first = not info.get("joined")
+            self.lobby = new
+            if first:
+                info["joined"] = True
+                self.log("ok", "Вы вошли в лобби")
+                self._publish_presence(force=True)
+            self._emit_lobby()
+        elif kind == "error":
+            message = str(msg.get("message") or "Хост отклонил вход")
+            self._lobby_error(message)
+            self._close_lobby_conn(conn, "ошибка лобби")
+            self._clear_lobby_local()
+        elif kind == "kicked":
+            banned = bool(msg.get("banned"))
+            self._lobby_error("Вас исключили из лобби" + (" (бан)" if banned else ""))
+            self._close_lobby_conn(conn, "исключён")
+            self._clear_lobby_local()
+        elif kind == "lobby_closed":
+            self._lobby_error("Хост закрыл лобби")
+            self._close_lobby_conn(conn, "лобби закрыто")
+            self._clear_lobby_local()
+        elif kind == "ping":
+            self._send_lobby(conn, {"type": "pong", "t": msg.get("t")})
+        elif kind == "pong":
+            try:
+                rtt = int(time.time() * 1000) - int(msg.get("t") or 0)
+            except (TypeError, ValueError):
+                return
+            if self.lobby is not None and 0 <= rtt < 60000:
+                self.lobby["host_ping"] = rtt
+                self._emit_lobby()
+
+    def _clear_lobby_local(self) -> None:
+        self.lobby = None
+        self._pending_lobby_join = None
+        self._stop_join(quiet=True)
+        self._publish_presence(force=True)
+        self._emit_lobby()
+        self._publish_status(force=True)
+
+    def _on_lobby_closed(self, conn: int, code: int) -> None:
+        info = self.lobby_conns.pop(conn, None)
+        if info is None:
+            return
+        # освобождаем запись соединения в SteamNet (даже если она уже в конечном статусе)
+        try:
+            self.net.close(conn, linger=False)
+        except Exception:
+            pass
+        if info["role"] == "host":
+            if self.lobby and self.lobby.get("is_host") and info.get("joined"):
+                sid = int(info.get("peer") or 0)
+                before = len(self.lobby["members"])
+                self.lobby["members"] = [m for m in self.lobby["members"] if m["id"] != sid]
+                if len(self.lobby["members"]) != before:
+                    name = info.get("name") or self.net.name_of(sid)
+                    self.log("info", f"{name} покинул лобби")
+                    self._add_system_message(f"{name} покинул лобби")
+                    self._sync_lobby()
+        elif info["role"] == "member":
+            if self.lobby is not None and not self.lobby.get("is_host"):
+                self._lobby_error("Связь с лобби потеряна")
+                self._clear_lobby_local()
+            elif self._pending_lobby_join is not None:
+                self._lobby_error("Не удалось подключиться к лобби")
+                self._pending_lobby_join = None
+
+    def _start_join_lobby(self, kwargs: dict) -> None:
+        if self.lobby is not None:
+            self._lobby_error("Вы уже в лобби")
+            return
+        if self.transport != "p2p":
+            self._lobby_error("Лобби доступно только через Steam.")
+            return
+        host_id = int(kwargs.get("host_id") or 0)
+        code = str(kwargs.get("code") or "").strip().upper()
+        if not host_id and code:
+            host_id = steamid_from_code(code)
+        if not host_id:
+            self._lobby_error("Неверный код лобби")
+            return
+        if host_id == self.net.my_steamid:
+            self._lobby_error("Это ваш собственный код — нажмите «Создать лобби».")
+            return
+        self._pending_lobby_join = {
+            "host_id": host_id,
+            "code": code,
+            "host_name": str(kwargs.get("host_name") or ""),
+            "relay_warned": False,
+            "created": time.monotonic(),
+        }
+        self._activate_pending_lobby()
+
+    def _start_join_lobby_code(self, kwargs: dict) -> None:
+        code = str(kwargs.get("code") or "").strip().upper()
+        host_id = steamid_from_code(code)
+        if not host_id:
+            self._lobby_error("Код лобби — 6–7 латинских букв и цифр, например ABC123.")
+            return
+        self._start_join_lobby({"host_id": host_id, "code": code})
+
+    def _relay_gate(self, cfg: dict) -> bool:
+        """Можно ли уже пробовать P2P-подключение.
+
+        Если relay в процессе инициализации (NeverTried/Waiting/Attempting/Retrying) —
+        ждём, но не дольше RELAY_WAIT_LIMIT секунд. Если relay уже признан недоступным
+        (Failed/CannotTry) — не блокируем навсегда: пробуем соединиться напрямую.
+        """
+        if self.transport != "p2p":
+            return True
+        status = self.net.relay_status()
+        if status == 100:
+            return True
+        if status not in (1, 2, 3, -10):
+            return True
+        now = time.monotonic()
+        started = cfg.get("wait_started")
+        if started is None:
+            cfg["wait_started"] = now
+            return False
+        return now - started >= RELAY_WAIT_LIMIT
+
+    def _activate_pending_lobby(self) -> None:
+        cfg = self._pending_lobby_join
+        if cfg is None:
+            return
+        if not self._relay_gate(cfg):
+            if not cfg["relay_warned"]:
+                cfg["relay_warned"] = True
+                self.log("info", "Ждём готовности сети Steam (relay), чтобы войти в лобби…")
+            return
+        try:
+            conn = self.net.connect_p2p(cfg["host_id"], LOBBY_VPORT)
+        except SteamError as exc:
+            self._pending_lobby_join = None
+            self._lobby_error(str(exc))
+            return
+        self._pending_lobby_join = None
+        self.lobby_conns[conn] = {
+            "role": "member", "peer": cfg["host_id"], "name": self.net.my_name,
+            "buf": bytearray(), "out": bytearray(), "joined": False,
+            "created": time.monotonic(),
+        }
+        self._send_lobby(conn, {
+            "type": "hello", "code": cfg["code"],
+            "steamid": self.net.my_steamid, "name": self.net.my_name,
+        })
+        self.log("info", f"Подключаюсь к лобби {cfg['code'] or cfg['host_id']}…")
+
+    def _leave_lobby(self, quiet: bool = False) -> None:
+        self._pending_lobby_join = None
+        if self.lobby is None:
+            for conn in list(self.lobby_conns):
+                self._close_lobby_conn(conn, "leave")
+            self._emit_lobby()
+            return
+        is_host = bool(self.lobby.get("is_host"))
+        self.lobby = None
+        if is_host:
+            for conn, info in list(self.lobby_conns.items()):
+                if info.get("joined"):
+                    self._send_lobby(conn, {"type": "lobby_closed"})
+                    self._lobby_close_soon(conn)
+                else:
+                    self._close_lobby_conn(conn, "lobby closed")
+            if self.lobby_listen_handle is not None and self.net:
+                try:
+                    self.net.release_listen(self.lobby_listen_handle)
+                except Exception:
+                    pass
+                self.lobby_listen_handle = None
+            for key in list(self.shares):
+                self._stop_share(key, quiet=True)
+        else:
+            for conn, info in list(self.lobby_conns.items()):
+                self._send_lobby(conn, {"type": "leave"})
+                self._close_lobby_conn(conn, "leave")
+            self._stop_join(quiet=True)
+        self._publish_presence(force=True)
+        self._emit_lobby()
+        self._publish_status(force=True)
+        if not quiet:
+            self.log("info", "Вы вышли из лобби")
+
+    def _lobby_chat(self, text: str) -> None:
+        text = _clean_chat(text, 500)
+        if not text or not self.lobby:
+            return
+        if self.lobby.get("is_host"):
+            self._add_chat_message(self.net.my_steamid, self.net.my_name, text)
+            self._sync_lobby()
+        else:
+            for conn, info in list(self.lobby_conns.items()):
+                if info["role"] == "member" and info.get("joined"):
+                    self._send_lobby(conn, {"type": "chat", "text": text})
+
+    def _lobby_kick(self, steamid: int, ban: bool) -> None:
+        if not self.lobby or not self.lobby.get("is_host"):
+            return
+        if not steamid or steamid == self.net.my_steamid:
+            return
+        if ban:
+            self._banned.add(steamid)
+        for conn, info in list(self.lobby_conns.items()):
+            if int(info.get("peer") or 0) == steamid:
+                self._send_lobby(conn, {"type": "kicked", "banned": ban})
+                self._lobby_close_soon(conn)
+        before = len(self.lobby["members"])
+        self.lobby["members"] = [m for m in self.lobby["members"] if m["id"] != steamid]
+        if len(self.lobby["members"]) != before:
+            name = self.net.name_of(steamid)
+            self.log("info", f"{name} исключён из лобби" + (" (бан)" if ban else ""))
+            self._add_system_message(f"{name} исключён" + (" и забанен" if ban else ""))
+            self._sync_lobby()
+
+    def _add_chat_message(self, sid: int, name: str, text: str) -> None:
+        if not self.lobby:
+            return
+        self._chat_seq += 1
+        self.lobby.setdefault("messages", []).append({
+            "id": self._chat_seq,
+            "from": int(sid or 0),
+            "name": _clean_text(name, 40) or "?",
+            "text": text,
+            "system": False,
+            "time": time.strftime("%H:%M"),
+        })
+        self.lobby["messages"] = self.lobby["messages"][-100:]
+
+    def _add_system_message(self, text: str) -> None:
+        if not self.lobby:
+            return
+        self._chat_seq += 1
+        self.lobby.setdefault("messages", []).append({
+            "id": self._chat_seq,
+            "from": 0,
+            "name": "",
+            "text": text,
+            "system": True,
+            "time": time.strftime("%H:%M"),
+        })
+        self.lobby["messages"] = self.lobby["messages"][-100:]
+
+    # ------------------------------------------------------------- раздача
+    def _after_shares_changed(self) -> None:
+        if self.lobby is not None and self.lobby.get("is_host"):
+            self._sync_lobby()
+        else:
+            self._publish_presence(force=True)
+
+    def _start_share(self, kwargs: dict) -> None:
+        proto = str(kwargs.get("proto", "tcp")).lower()
+        if proto not in ("tcp", "udp"):
+            raise SteamError("Протокол должен быть tcp или udp")
+        port = int(kwargs["port"])
+        if not 0 < port < 65536:
+            raise SteamError("Порт должен быть в диапазоне 1..65535")
+        key = f"{proto}:{port}"
+        if key in self.shares:
+            raise SteamError(f"Порт {proto.upper()} {port} уже раздаётся")
+
+        friends_only = bool(kwargs.get("friends_only", True))
+        ip_listen = kwargs.get("ip_listen")
+
+        if self.transport == "ip":
+            if not ip_listen:
+                raise SteamError("Для отладочного режима нужен ip_listen")
+            handle = self.net.listen_ip(ip_listen[0], int(ip_listen[1]))
+            virtual_port = int(ip_listen[1])
+        else:
+            handle = None
+            last_error: Exception | None = None
+            for _ in range(8):
+                self._vport_seq += 1
+                virtual_port = 10000 + self._vport_seq
+                if virtual_port == LOBBY_VPORT:
+                    continue
+                try:
+                    handle = self.net.listen_p2p(virtual_port)
+                    break
+                except SteamError as exc:
+                    last_error = exc
+            if handle is None:
+                raise SteamError(f"Не удалось открыть listen-сокет Steam: {last_error}")
+
+        relay = self.net.relay_status()
+        if relay != 100:
+            if relay in (1, 2, 3, -10):
+                self.log("info", "Сеть Steam (relay) ещё разогревается — порт уже слушается, "
+                                 "подключения пойдут через несколько секунд.")
+            else:
+                self.log("warn", "Сеть Steam (relay) сейчас недоступна — порт уже слушается, "
+                                 "подключения попробуют пойти напрямую.")
+
+        share = Share(key=key, proto=proto, port=port, virtual_port=virtual_port,
+                      listen_handle=handle, friends_only=friends_only)
+        self.shares[key] = share
+        self.share_by_handle[handle] = key
+        game = game_name(proto, port)
+        label = f"{game} — {proto.upper()} {port}" if game else f"{proto.upper()}-порт {port}"
+        self.log("ok", f"Раздаю {label}"
+                       f"{' (только друзьям)' if friends_only else ' (всем)'}")
+        self.events.put(("share_started", {"key": key, "proto": proto, "port": port,
+                                           "virtual_port": virtual_port,
+                                           "name": share.title}))
+        self._after_shares_changed()
+        self._publish_status(force=True)
+
+    def _stop_share(self, key: str, quiet: bool = False) -> None:
+        share = self.shares.pop(key, None)
+        if share is None:
+            return
+        for link in list(self.links.values()):
+            if link.share_key == key:
+                self._drop(link, None)
+        self.share_by_handle.pop(share.listen_handle, None)
+        if self.net is not None:
+            try:
+                self.net.release_listen(share.listen_handle)
+            except Exception:
+                pass
+        if not quiet:
+            self.log("info", f"Больше не раздаю {share.title} ({share.proto.upper()} {share.port})")
+        self.events.put(("share_stopped", {"key": key}))
+        self._after_shares_changed()
+        self._publish_status(force=True)
+
+    # ------------------------------------------------------------- подключение
+    def _start_join(self, kwargs: dict) -> None:
+        self._stop_join(quiet=True)
+        proto = str(kwargs.get("proto", "tcp")).lower()
+        if proto not in ("tcp", "udp"):
+            raise SteamError("Протокол должен быть tcp или udp")
+        port = int(kwargs["port"])
+        if not 0 < port < 65536:
+            raise SteamError("Порт должен быть в диапазоне 1..65535")
+        friend = int(kwargs.get("friend") or 0)
+        if self.transport == "p2p" and not friend:
+            raise SteamError("Не указан SteamID друга")
+
+        self.pending_join = {
+            "proto": proto,
+            "port": port,
+            "friend": friend,
+            "virtual_port": int(kwargs.get("virtual_port") or 0),
+            "ip_target": kwargs.get("ip_target"),
+            "bind": str(kwargs.get("bind") or "127.0.0.1"),
+            "local_port": int(kwargs.get("local_port") or 0),
+            "relay_warned": False,
+            "bind_warned": False,
+        }
+        self._activate_pending_join(force=True)
+
+    def _activate_pending_join(self, force: bool = False) -> None:
+        cfg = self.pending_join
+        if cfg is None:
+            return
+        if not self._relay_gate(cfg):
+            if not cfg["relay_warned"]:
+                cfg["relay_warned"] = True
+                self.log("info", "Ждём готовности сети Steam (relay)…")
+            return
+
+        proto = cfg["proto"]
+        bind = cfg["bind"]
+        preferred = cfg["local_port"] or cfg["port"]
+        try:
+            local_port = find_free_port(proto, preferred, bind)
+        except OSError as exc:
+            self.pending_join = None
+            raise SteamError(f"Не могу занять {bind}:{preferred} — {exc}") from exc
+
+        sock_type = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
+        listener = socket.socket(socket.AF_INET, sock_type)
+        try:
+            if proto == "tcp":
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((bind, local_port))
+            listener.setblocking(False)
+            if proto == "tcp":
+                listener.listen(64)
+        except OSError as exc:
+            listener.close()
+            self.pending_join = None
+            raise SteamError(
+                f"Не могу занять {bind}:{local_port} ({exc}). "
+                "Закройте игру или укажите другой локальный порт."
+            ) from exc
+
+        self.join = Join(proto=proto, port=cfg["port"], local_port=local_port,
+                         friend=cfg["friend"], virtual_port=cfg["virtual_port"],
+                         listener=listener, ip_target=cfg["ip_target"])
+        self.join_up = 0
+        self.join_down = 0
+        self.by_addr.clear()
+        self.pending_join = None
+
+        if local_port != cfg["port"]:
+            self.log("info", f"Порт {cfg['port']} занят — локально слушаю {local_port}")
+        if self.transport == "ip":
+            host, hport = self.join.ip_target
+            self.log("ok", f"Отладка: подключаюсь к {host}:{hport} как к Steam-хосту")
+        else:
+            self.log("ok", f"Подключаюсь к {self.net.name_of(self.join.friend)} — "
+                           f"{proto.upper()} {cfg['port']}")
+        self.log("info", f"Теперь в игре подключайтесь к 127.0.0.1:{local_port}")
+        self.events.put(("join_started", {
+            "friend": self.join.friend, "proto": proto, "port": cfg["port"],
+            "local_port": local_port, "name": self.net.name_of(self.join.friend),
+        }))
+        self._publish_status(force=True)
+
+    def _stop_join(self, quiet: bool = False) -> None:
+        self.pending_join = None
+        join = self.join
+        if join is None:
+            return
+        for link in list(self.links.values()):
+            if link.join:
+                self._drop(link, None)
+        try:
+            join.listener.close()
+        except OSError:
+            pass
+        self.join = None
+        self.by_addr.clear()
+        if not quiet:
+            self.log("info", "Подключение к другу остановлено")
+        self.events.put(("join_stopped", {}))
+        self._publish_status(force=True)
+
+    def _teardown_all(self) -> None:
+        if self.lobby is not None or self._pending_lobby_join is not None:
+            self._leave_lobby(quiet=True)
+        for key in list(self.shares):
+            self._stop_share(key, quiet=True)
+        self._stop_join(quiet=True)
+        self.links.clear()
+        self.by_addr.clear()
+        self.total_up = 0
+        self.total_down = 0
+        self.join_up = 0
+        self.join_down = 0
+        self.peer_up.clear()
+        self.peer_down.clear()
+        self._lobby_stats_at = 0.0
+        self._lobby_ping_at = 0.0
+        self._publish_status(force=True)
+
+    # ------------------------------------------------------------------ шаг
+    def _step(self) -> None:
+        for conn, peer in self.net.take_accepted():
+            self._on_incoming(conn, peer)
+        for conn, code in self.net.take_closed():
+            if conn in self.lobby_conns:
+                # дочитываем последние сообщения, пришедшие вместе с закрытием
+                info = self.lobby_conns[conn]
+                self._drain_lobby_inbox(conn, info)
+                if conn in self.lobby_conns:
+                    self._on_lobby_closed(conn, code)
+                continue
+            self._on_closed(conn, code)
+
+        self._step_lobby()
+
+        if self.join is not None:
+            if self.join.proto == "tcp":
+                self._accept_local_tcp()
+            else:
+                self._drain_local_udp()
+
+        for link in list(self.links.values()):
+            if link.closed:
+                continue
+            try:
+                if link.proto == "tcp":
+                    self._step_tcp(link)
+                else:
+                    self._step_udp(link)
+            except OSError as exc:
+                self._drop(link, f"сокет: {exc}")
+        self._sweep_idle()
+
+    def _who(self, link: Link) -> str:
+        if link.addr:
+            return f"{link.addr[0]}:{link.addr[1]}"
+        if link.peer:
+            return self.net.name_of(link.peer) if self.net else str(link.peer)
+        return "клиент"
+
+    def _on_incoming(self, conn: int, peer: int) -> None:
+        handle = self.net.listen_of(conn)
+        if self.lobby_listen_handle is not None and handle == self.lobby_listen_handle:
+            self._on_lobby_incoming(conn, peer)
+            return
+        key = self.share_by_handle.get(handle, "")
+        share = self.shares.get(key)
+        if share is None:
+            self.net.close(conn, linger=False)
+            return
+        if share.friends_only and peer and not self.net.is_friend(peer):
+            self.log("warn", f"Отклонён {self.net.name_of(peer)}: не в списке друзей")
+            self.net.close(conn, linger=False)
+            return
+        try:
+            if share.proto == "tcp":
+                sock = socket.create_connection(("127.0.0.1", share.port), timeout=5)
+                sock.setblocking(False)
+            else:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.connect(("127.0.0.1", share.port))
+                sock.setblocking(False)
+        except OSError as exc:
+            self.log("error", f"Нет локального сервера на 127.0.0.1:{share.port} ({exc})")
+            self.net.close(conn, linger=False)
+            return
+        link = Link(conn=conn, sock=sock, proto=share.proto, peer=peer,
+                    check_friend=(share.friends_only and not peer),
+                    share_key=share.key)
+        self.links[conn] = link
+        self.log("ok", f"{self.net.name_of(peer)} подключается к «{share.title}» "
+                       f"({share.proto.upper()} {share.port})")
+
+    def _on_closed(self, conn: int, code: int) -> None:
+        link = self.links.get(conn)
+        if link is None:
+            try:
+                self.net.close(conn, linger=False)
+            except Exception:
+                pass
+            return
+        if code in (0, 1000):
+            self.log("info", f"{self._who(link)}: соединение закрыто")
+        else:
+            self.log("warn", f"{self._who(link)}: {describe_end(code)}")
+            if code == 3004:
+                self.log("info", "Подсказка: у хоста этот порт сейчас не раздаётся.")
+            elif code in (2002, 2006, 4003, 4005, 4006):
+                self.log("info", "Подсказка: сеть Steam/relay не смогла пробить соединение — "
+                                 "подождите пару секунд и попробуйте снова.")
+            elif code >= 5000:
+                self.log("info", "Подсказка: проверьте, что у второй стороны запущен "
+                                 "Sidelane и вы в друзьях.")
+        self._drop(link, None)
+
+    def _connect_steam(self) -> int:
+        join = self.join
+        if self.transport == "ip":
+            host, port = join.ip_target
+            return self.net.connect_ip(host, int(port))
+        return self.net.connect_p2p(join.friend, join.virtual_port)
+
+    def _accept_local_tcp(self) -> None:
+        for _ in range(32):
+            try:
+                sock, addr = self.join.listener.accept()
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            sock.setblocking(False)
+            try:
+                conn = self._connect_steam()
+            except SteamError as exc:
+                self.log("error", str(exc))
+                sock.close()
+                continue
+            self.links[conn] = Link(conn=conn, sock=sock, proto="tcp", join=True,
+                                    peer=self.join.friend)
+            self.log("info", f"Локальный клиент {addr[0]}:{addr[1]} -> Steam")
+
+    def _drain_local_udp(self) -> None:
+        for _ in range(256):
+            try:
+                data, addr = self.join.listener.recvfrom(65535)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                return
+            link = self.by_addr.get(addr)
+            if link is None:
+                try:
+                    conn = self._connect_steam()
+                except SteamError as exc:
+                    self.log("error", str(exc))
+                    continue
+                link = Link(conn=conn, sock=self.join.listener, proto="udp", addr=addr,
+                            owns_sock=False, join=True, peer=self.join.friend)
+                self.by_addr[addr] = link
+                self.links[conn] = link
+                self.log("info", f"UDP-клиент {addr[0]}:{addr[1]} -> Steam")
+            if len(link.dgrams) < UDP_MAX_DGRAMS:
+                link.dgrams.append(data)
+            link.last_active = time.monotonic()
+
+    # ---------------------------------------------------------------- TCP шаг
+    def _step_tcp(self, link: Link) -> None:
+        state = self.net.state(link.conn)
+        if state in (CONN_INVALID,) or state in TERMINAL_STATES:
+            self._drop(link, None)
+            return
+        if state != CONN_CONNECTED:
+            return
+        if not link.ready:
+            if link.check_friend:
+                link.check_friend = False
+                actual = self.net.peer(link.conn)
+                if actual and not self.net.is_friend(actual):
+                    self._drop(link, f"{self.net.name_of(actual)}: не в списке друзей")
+                    return
+                if actual:
+                    link.peer = actual
+            link.ready = True
+            self.log("ok", f"Туннель с {self._who(link)} установлен")
+
+        # локальный -> Steam
+        if (not link.local_eof and len(link.to_steam) < MAX_BUFFER
+                and self.net.pending_reliable(link.conn) < PENDING_CAP):
+            try:
+                data = link.sock.recv(CHUNK)
+            except (BlockingIOError, InterruptedError):
+                data = None
+            except OSError:
+                data = b""
+            if data:
+                link.to_steam += data
+            elif data == b"":
+                link.local_eof = True
+
+        while link.to_steam:
+            if self.net.pending_reliable(link.conn) >= PENDING_CAP:
+                break
+            chunk = bytes(link.to_steam[:CHUNK])
+            code = self.net.send(link.conn, chunk, SEND_RELIABLE_NO_NAGLE)
+            if code == 25:  # k_EResultLimitExceeded — буфер отправки полон
+                break
+            if code != 1:
+                self._drop(link, f"не удалось отправить в Steam (EResult {code})")
+                return
+            link.up += len(chunk)
+            del link.to_steam[:len(chunk)]
+
+        if link.local_eof and not link.to_steam:
+            self._drop(link, None, linger=True)
+            return
+
+        # Steam -> локальный
+        messages = self.net.receive(link.conn)
+        if messages is None:
+            self._drop(link, None)
+            return
+        for message in messages:
+            link.to_local += message
+            link.down += len(message)
+        if len(link.to_local) > MAX_BUFFER:
+            self._drop(link, "получатель не успевает читать")
+            return
+        while link.to_local:
+            try:
+                sent = link.sock.send(link.to_local[:CHUNK])
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                self._drop(link, "локальный сокет закрылся")
+                return
+            if sent <= 0:
+                break
+            del link.to_local[:sent]
+
+    # ---------------------------------------------------------------- UDP шаг
+    def _step_udp(self, link: Link) -> None:
+        state = self.net.state(link.conn)
+        if state == CONN_INVALID or state in TERMINAL_STATES:
+            self._drop(link, None)
+            return
+        if state != CONN_CONNECTED:
+            if len(link.dgrams) > UDP_MAX_DGRAMS:
+                del link.dgrams[: len(link.dgrams) - UDP_MAX_DGRAMS]
+            return
+        if not link.ready:
+            if link.check_friend:
+                link.check_friend = False
+                actual = self.net.peer(link.conn)
+                if actual and not self.net.is_friend(actual):
+                    self._drop(link, f"{self.net.name_of(actual)}: не в списке друзей")
+                    return
+                if actual:
+                    link.peer = actual
+            link.ready = True
+            self.log("ok", f"UDP-туннель с {self._who(link)} установлен")
+
+        messages = self.net.receive(link.conn)
+        if messages is None:
+            self._drop(link, None)
+            return
+        for message in messages:
+            link.down += len(message)
+            link.last_active = time.monotonic()
+            try:
+                if link.addr:
+                    link.sock.sendto(message, link.addr)
+                else:
+                    link.sock.send(message)
+            except OSError:
+                pass
+
+        while link.dgrams:
+            datagram = link.dgrams.pop(0)
+            self._udp_send(link, datagram)
+
+        if link.owns_sock:
+            for _ in range(64):
+                try:
+                    datagram = link.sock.recv(65535)
+                except (BlockingIOError, InterruptedError):
+                    break
+                except OSError:
+                    break
+                if not datagram:
+                    break
+                self._udp_send(link, datagram)
+                link.last_active = time.monotonic()
+
+    def _udp_send(self, link: Link, datagram: bytes) -> None:
+        code = self.net.send(link.conn, datagram, SEND_UNRELIABLE_NO_DELAY)
+        if code == 25:
+            # не влезло в один пакет — отправим надёжно, лучше так, чем никак
+            code = self.net.send(link.conn, datagram, SEND_RELIABLE)
+        if code in (1, 25):
+            link.up += len(datagram)
+
+    def _sweep_idle(self) -> None:
+        now = time.monotonic()
+        for link in list(self.links.values()):
+            if link.proto == "udp" and link.addr and now - link.last_active > UDP_IDLE_TIMEOUT:
+                self._drop(link, "UDP-клиент молчит, закрываю")
+
+    def _drop(self, link: Link, reason: str | None, linger: bool = False) -> None:
+        if link.closed:
+            return
+        link.closed = True
+        self.total_up += link.up
+        self.total_down += link.down
+        if link.share_key:
+            share = self.shares.get(link.share_key)
+            if share is not None:
+                share.up += link.up
+                share.down += link.down
+        if link.join:
+            self.join_up += link.up
+            self.join_down += link.down
+        if link.peer:
+            self.peer_up[link.peer] = self.peer_up.get(link.peer, 0) + link.up
+            self.peer_down[link.peer] = self.peer_down.get(link.peer, 0) + link.down
+        self.links.pop(link.conn, None)
+        if link.addr:
+            self.by_addr.pop(link.addr, None)
+        if self.net is not None:
+            try:
+                self.net.close(link.conn, linger=linger)
+            except Exception:
+                pass
+        if link.owns_sock:
+            try:
+                link.sock.close()
+            except OSError:
+                pass
+        link.to_local.clear()
+        link.to_steam.clear()
+        link.dgrams.clear()
+        if reason:
+            self.log("warn", f"{self._who(link)}: {reason}")
+
+    # ------------------------------------------------------------- присутствие
+    def _presence_string(self) -> str:
+        if not self.net:
+            return ""
+        if self.lobby is not None:
+            lobby = self.lobby
+            role = "h" if lobby.get("is_host") else "m"
+            items: list[str] = []
+            if role == "h":
+                for share in self.shares.values():
+                    title = _clean_text(share.title, 40)
+                    items.append(f"{share.proto}:{share.port}:{title}:{share.virtual_port}")
+            host_name = _clean_text(lobby.get("host_name") or self.net.my_name, 40)
+            value = f"2|{lobby['code']}|{lobby['host_id']}|{role}|{host_name}|{';'.join(items)}"
+            return value[:PRESENCE_LIMIT]
+        items = []
+        for share in self.shares.values():
+            title = _clean_text(share.title, 40)
+            items.append(f"{share.proto}:{share.port}:{title}:{share.virtual_port}")
+        name = _clean_text(self.net.my_name, 40)
+        return ("1|" + name + "|" + ";".join(items))[:PRESENCE_LIMIT]
+
+    def _publish_presence(self, force: bool = False) -> None:
+        if force:
+            self._last_presence = 0.0
+        self._maybe_publish_presence()
+
+    def _maybe_publish_presence(self) -> None:
+        if self.transport != "p2p" or not self.net:
+            return
+        now = time.monotonic()
+        value = self._presence_string()
+        changed = value != self._presence_value
+        if not changed and now - self._last_presence < PRESENCE_EVERY:
+            return
+        self._last_presence = now
+        if self.net.set_presence(value):
+            self._presence_value = value
+
+    def _read_friend_presence(self) -> None:
+        if self.transport != "p2p" or not self.net:
+            return
+        now = time.monotonic()
+        if now - self._last_presence_read < PRESENCE_READ_EVERY:
+            return
+        self._last_presence_read = now
+        result: dict[int, dict] = {}
+        for friend in self._friends:
+            sid = int(friend["id"])
+            if not friend["state"]:
+                continue
+            raw = self.net.friend_presence(sid)
+            parsed = parse_presence(raw)
+            self.net.request_friend_presence(sid)
+            raw2 = self.net.friend_presence(sid)
+            parsed2 = parse_presence(raw2) or parsed
+            result[sid] = {
+                "id": sid,
+                "name": friend["name"],
+                "state": friend["state"],
+                "sidelane": parsed2 is not None,
+                "shares": parsed2["shares"] if parsed2 else [],
+                "lobby": parsed2.get("lobby") if parsed2 else None,
+                "online": True,
+            }
+        self._presence = result
+        changed = result != self._presence_sent
+        if changed or not self._presence_sent:
+            self._presence_sent = {k: dict(v) for k, v in result.items()}
+            self.events.put(("presence", result))
+        self._maybe_fetch_avatars()
+
+    def _maybe_fetch_avatars(self) -> None:
+        """Подтянуть аватары из Steam для себя и друзей в сети (по одному разу)."""
+        if (self.transport != "p2p" or not self.net
+                or not getattr(self.net, "connected", True)):
+            return
+        fetch = getattr(self.net, "friend_avatar", None)
+        if fetch is None:
+            return
+        wanted = [self.net.my_steamid]
+        wanted += [int(f["id"]) for f in self._friends if f.get("state")]
+        changed = False
+        for sid in wanted:
+            if sid in self._avatars:
+                continue
+            data = fetch(sid)
+            if data is not None:
+                self._avatars[sid] = data
+                changed = True
+        if changed:
+            self.events.put(("avatars", dict(self._avatars)))
+
+    # ------------------------------------------------------------- телеметрия
+    def _maybe_refresh_friends(self) -> None:
+        now = time.monotonic()
+        if self._friends_pending or now - self._last_friends > FRIENDS_EVERY:
+            self._friends_pending = False
+            self._last_friends = now
+            try:
+                friends = self.net.friends()
+            except Exception:
+                return
+            changed = [(f["id"], f["name"], f["state"]) for f in friends] != \
+                      [(f["id"], f["name"], f["state"]) for f in self._friends]
+            self._friends = friends
+            if changed:
+                self.events.put(("friends", friends))
+                self._last_presence_read = 0.0
+            self._maybe_fetch_avatars()
+
+    def _publish_status(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_status < 0.4:
+            return
+        self._last_status = now
+        active = [link for link in self.links.values() if not link.closed]
+
+        peer_ids = set(self.peer_up) | set(self.peer_down) | {link.peer for link in active if link.peer}
+        peers: dict[int, dict] = {}
+        for sid in peer_ids:
+            mine = [link for link in active if link.peer == sid]
+            peers[int(sid)] = {
+                "up": self.peer_up.get(sid, 0) + sum(link.up for link in mine),
+                "down": self.peer_down.get(sid, 0) + sum(link.down for link in mine),
+                "conns": len(mine),
+            }
+
+        shares = []
+        for share in self.shares.values():
+            mine = [link for link in active if link.share_key == share.key]
+            shares.append({
+                "key": share.key,
+                "proto": share.proto,
+                "port": share.port,
+                "name": share.title,
+                "virtual_port": share.virtual_port,
+                "connections": len(mine),
+                "up": share.up + sum(link.up for link in mine),
+                "down": share.down + sum(link.down for link in mine),
+            })
+
+        join = None
+        if self.join is not None:
+            mine = [link for link in active if link.join]
+            join = {
+                "proto": self.join.proto,
+                "port": self.join.port,
+                "local_port": self.join.local_port,
+                "friend": self.join.friend,
+                "name": self.net.name_of(self.join.friend),
+                "connections": len(mine),
+                "up": self.join_up + sum(link.up for link in mine),
+                "down": self.join_down + sum(link.down for link in mine),
+            }
+
+        up = self.total_up + sum(link.up for link in active)
+        down = self.total_down + sum(link.down for link in active)
+        self.events.put((
+            "status",
+            {
+                "shares": shares,
+                "join": join,
+                "peers": peers,
+                "up": up,
+                "down": down,
+                "relay": self.net.relay_status() if self.net else 0,
+                "waiting_relay": bool(self.pending_join or self._pending_lobby_join),
+                "presence": self._presence_value,
+            },
+        ))
+
+
+def human_bytes(value: int) -> str:
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if value < 1024 or unit == "ГБ":
+            return f"{value:.0f} {unit}" if unit == "Б" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} ГБ"

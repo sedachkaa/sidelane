@@ -1,0 +1,16 @@
+﻿# build artifacts
+/dist/
+/build/pyinstaller/
+__pycache__/
+*.pyc
+*.pyo
+
+# vendored Steamworks binary (download separately / copy from Steam)
+vendor/steam_api64.dll
+
+# local runtime
+sidelane.json
+
+# temp
+*.log
+*.tmp
