@@ -52,6 +52,7 @@ class App:
         self._tray_icon = None
         self._tray_actions: queue.Queue = queue.Queue()
         self._tray_notified = False
+        self._restore_maximized = True
         self._join_attempt: dict | None = None
         self._code_visible = False
         self.member_rows: dict[int, dict] = {}
@@ -87,6 +88,7 @@ class App:
         root.geometry("1120x800")
         root.minsize(980, 680)
         root.configure(background=BG)
+        self._maximize()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         setup_style()
@@ -1331,12 +1333,35 @@ class App:
                 self._exit_app()
                 return
 
+    def _maximize(self) -> None:
+        """Открывать окно сразу развёрнутым на весь экран."""
+        try:
+            if sys.platform == "win32":
+                self.root.state("zoomed")
+            else:
+                self.root.attributes("-zoomed", True)
+            return
+        except tk.TclError:
+            pass
+        try:
+            width = self.root.winfo_screenwidth()
+            height = self.root.winfo_screenheight()
+            self.root.geometry(f"{width}x{height}+0+0")
+        except tk.TclError:
+            pass
+
     def _restore_window(self) -> None:
         if self._closing:
             return
         try:
             self.root.deiconify()
-            self.root.state("normal")
+            if self._restore_maximized:
+                if sys.platform == "win32":
+                    self.root.state("zoomed")
+                else:
+                    self.root.attributes("-zoomed", True)
+            else:
+                self.root.state("normal")
             self.root.lift()
             self.root.focus_force()
             self.root.after(120, self._show_pending_invite)
@@ -1359,6 +1384,10 @@ class App:
             except tk.TclError:
                 self.friends_dialog = None
         self._close_invite_windows()
+        try:
+            self._restore_maximized = (self.root.state() == "zoomed")
+        except tk.TclError:
+            self._restore_maximized = False
         try:
             self.root.withdraw()
         except tk.TclError:
