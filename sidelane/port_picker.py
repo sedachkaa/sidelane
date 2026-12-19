@@ -44,11 +44,7 @@ class PortPicker(tk.Toplevel):
         tk.Label(self, text="ВЫБРАТЬ ПОРТЫ", bg=BG, fg=ACCENT_TEXT,
                  font=font(8, "bold")).pack(anchor="w", padx=20, pady=(16, 2))
         tk.Label(self, text="Что раздать?", bg=BG, fg=FG,
-                 font=font(17, "bold")).pack(anchor="w", padx=20)
-        tk.Label(self, text="Sidelane сам нашёл серверы на этом компьютере — "
-                            "отметьте нужные или добавьте порт вручную.",
-                 bg=BG, fg=MUTED, font=font(8), wraplength=720,
-                 justify="left").pack(anchor="w", padx=20, pady=(1, 10))
+                 font=font(17, "bold")).pack(anchor="w", padx=20, pady=(0, 10))
 
         manual = tk.Frame(self, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         manual.pack(fill="x", padx=20, pady=(0, 8))
@@ -166,7 +162,7 @@ class PortPicker(tk.Toplevel):
                      font=font(10)).pack()
             hint = ("Включите «Показывать все порты» или добавьте порт вручную."
                     if not self.show_all.get() and self.rows else
-                    "Запустите сервер игры и нажмите «Обновить».")
+                    "Запустите сервер игры.")
             tk.Label(box, text=hint, bg=BG, fg=DIM, font=font(8)).pack(pady=(4, 0))
             self._update_footer()
             return

@@ -14,7 +14,9 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 from ctypes import (
     CFUNCTYPE,
@@ -36,6 +38,33 @@ from queue import Empty, SimpleQueue
 
 IS_WINDOWS = sys.platform.startswith("win")
 DLL_NAMES = ("steam_api64.dll",) if IS_WINDOWS else ("libsteam_api.so",)
+
+_reinit_seq = 0
+
+
+def _fresh_dll_copy(path: Path) -> Path:
+    """Копия steam_api64.dll с уникальным именем.
+
+    Steamworks SDK нельзя инициализировать повторно в том же загруженном
+    модуле после SteamAPI_Shutdown. Свежая копия DLL даёт чистые глобальные
+    переменные, поэтому переподключение после перезапуска Steam работает
+    в том же процессе.
+    """
+    global _reinit_seq
+    _reinit_seq += 1
+    directory = Path(tempfile.gettempdir()) / "Sidelane"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        for old in directory.glob("steam_api64_*.dll"):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        target = directory / f"steam_api64_{os.getpid()}_{_reinit_seq}.dll"
+        shutil.copyfile(path, target)
+        return target
+    except OSError:
+        return path
 
 # --- флаги отправки (ESteamNetworkingSocketsSendFlags) ---
 SEND_UNRELIABLE = 0
@@ -202,6 +231,8 @@ class SteamNet:
         self.my_steamid = 0
         self.my_name = ""
         self.connected = False
+        self._initialized = False
+        self._is_running_fn = None
 
         self._events: SimpleQueue = SimpleQueue()
         self._conns: dict[int, dict] = {}
@@ -286,7 +317,7 @@ class SteamNet:
                 return ptr
         raise SteamError("В steam_api64.dll нет нужного интерфейса: " + names[0])
 
-    def init(self) -> bool:
+    def init(self, fresh_copy: bool = False) -> bool:
         # Если приложение запущено через Steam как «сторонняя игра», Steam выставляет
         # SteamAppId=идентификатор ярлыка. С ним SteamAPI_Init падает («app not owned»),
         # поэтому убираем их и используем appid из steam_appid.txt.
@@ -294,6 +325,8 @@ class SteamNet:
             os.environ.pop(var, None)
 
         path = self._find_dll()
+        if fresh_copy:
+            path = _fresh_dll_copy(path)
         self._ensure_appid_file()
         if IS_WINDOWS:
             self._dll_dir_handle = os.add_dll_directory(str(path.parent))
@@ -304,6 +337,7 @@ class SteamNet:
         self._init_fn = self._bind("SteamAPI_Init", c_bool)
         self._shutdown_fn = self._bind("SteamAPI_Shutdown", None)
         self._run_callbacks = self._bind("SteamAPI_RunCallbacks", None)
+        self._is_running_fn = self._bind("SteamAPI_IsSteamRunning", c_bool)
 
         # SteamAPI_Init обязан быть вызван ДО получения интерфейсов
         if not self._init_fn():
@@ -312,6 +346,7 @@ class SteamNet:
                 "Проверьте: клиент Steam запущен и вы вошли в аккаунт,\n"
                 "файл steam_appid.txt лежит рядом с main.py."
             )
+        self._initialized = True
 
         self.user_iface = self._iface([f"SteamAPI_SteamUser_v{v:03d}" for v in range(25, 10, -1)])
         self.friends_iface = self._iface([f"SteamAPI_SteamFriends_v{v:03d}" for v in range(20, 12, -1)])
@@ -390,6 +425,9 @@ class SteamNet:
         self._clear_presence = self._bind(
             "SteamAPI_ISteamFriends_ClearRichPresence", None, (P,)
         )
+        self._reply_friend = self._bind(
+            "SteamAPI_ISteamFriends_ReplyToFriendMessage", c_bool, (P, c_uint64, c_char_p)
+        )
         self._get_friend_presence = self._bind(
             "SteamAPI_ISteamFriends_GetFriendRichPresence", c_char_p, (P, c_uint64, c_char_p)
         )
@@ -414,6 +452,24 @@ class SteamNet:
         self.my_steamid = int(self._get_steamid(self.user_iface))
         name = self._persona_name(self.friends_iface)
         self.my_name = name.decode("utf-8", "replace") if name else str(self.my_steamid)
+
+        # Во время перезапуска SteamAPI_Init может успеть вернуть True, хотя клиент
+        # уже выходит или ещё не вошёл в аккаунт. Такой сеанс сразу развалится.
+        running = True
+        if self._is_running_fn is not None:
+            try:
+                running = bool(self._is_running_fn())
+            except Exception:
+                running = False
+        logged = True
+        if self._logged_on is not None and self.user_iface:
+            try:
+                logged = bool(self._logged_on(self.user_iface))
+            except Exception:
+                logged = False
+        if not running or not logged:
+            self.shutdown()
+            raise SteamError("Клиент Steam ещё не готов — жду завершения перезапуска…")
 
         # Колбэки статусов соединений
         self._cb_ref = CONN_STATUS_CB(self._on_conn_status)
@@ -450,9 +506,46 @@ class SteamNet:
                 pass
         self._listens.clear()
         self._conns.clear()
-        if self._shutdown_fn:
-            self._shutdown_fn()
+        self._accepted.clear()
+        self._closed.clear()
+        self._outgoing.clear()
+        try:
+            while True:
+                self._events.get_nowait()
+        except Exception:
+            pass
+        if self._initialized and self._shutdown_fn:
+            try:
+                self._shutdown_fn()
+            except Exception:
+                pass
+        self._initialized = False
         self.connected = False
+        handle = self._dll_dir_handle
+        self._dll_dir_handle = None
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                pass
+
+    def is_steam_running(self) -> bool:
+        """Запущен ли клиент Steam (ложно после его перезапуска/выхода)."""
+        if not self.connected:
+            return False
+        if self._is_running_fn is not None:
+            try:
+                if not self._is_running_fn():
+                    return False
+            except Exception:
+                return False
+        if self._logged_on is not None and self.user_iface:
+            try:
+                if not self._logged_on(self.user_iface):
+                    return False
+            except Exception:
+                return False
+        return True
 
     # --------------------------------------------------------------- колбэки
     def _on_conn_status(self, pinfo) -> None:
@@ -646,6 +739,16 @@ class SteamNet:
                 self._clear_presence(self.friends_iface)
             except Exception:
                 pass
+
+    def send_friend_message(self, steamid: int, text: str) -> bool:
+        """Отправить сообщение другу в чат Steam (если возможно)."""
+        if not self.connected or not self._reply_friend or not steamid or not text:
+            return False
+        try:
+            return bool(self._reply_friend(self.friends_iface, int(steamid),
+                                           str(text).encode("utf-8")))
+        except Exception:
+            return False
 
     def request_friend_presence(self, steamid: int) -> None:
         if self.connected and self._request_friend_presence:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import struct
 import tkinter as tk
+import tkinter.font as tkfont
 import zlib
 from tkinter import ttk
 
@@ -60,58 +61,159 @@ def round_rect(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float,
     return canvas.create_polygon(points, smooth=True, **kwargs)
 
 
-class Button(tk.Label):
-    """Плоская кнопка на Label — полный контроль над цветами в тёмной теме."""
+class Button(tk.Canvas):
+    """Скруглённая кнопка с hover/pressed/disabled-состояниями на Canvas."""
 
     KINDS = {
-        "primary": (ACCENT, "#ffffff", ACCENT_HOVER),
-        "soft": (ACCENT_SOFT, ACCENT_TEXT, "#24395c"),
-        "ghost": (PANEL_2, FG, "#1a2739"),
-        "quiet": (PANEL, MUTED, PANEL_2),
-        "danger": (PANEL_2, "#ff9d9d", "#2b1d25"),
-        "stop": ("#2b1d25", "#ff9d9d", "#3a232d"),
-        "chip": (ACCENT_SOFT, ACCENT_TEXT, ACCENT_SOFT),
+        # kind: (fill, text, hover_fill, border, hover_border, pressed_fill)
+        "primary": (ACCENT, "#ffffff", ACCENT_HOVER, "#6b9cff", "#9bbcff", "#3a6ee0"),
+        "soft": (ACCENT_SOFT, ACCENT_TEXT, "#24395c", "#2b466f", "#3c5f94", "#16243d"),
+        "ghost": (PANEL_2, FG, "#1a2739", BORDER, "#2c405c", "#0e1622"),
+        "quiet": (PANEL, MUTED, PANEL_2, PANEL, BORDER, "#0c121c"),
+        "danger": (PANEL_2, "#ff9d9d", "#2b1d25", BORDER, "#5a303a", "#24171f"),
+        "stop": ("#2b1d25", "#ff9d9d", "#3a232d", "#4a2a34", "#6a3b48", "#21151c"),
+        "chip": (ACCENT_SOFT, ACCENT_TEXT, "#24395c", "#2b466f", "#3c5f94", "#16243d"),
+        "success": ("#173326", "#8ff0b4", "#1d4231", "#27563f", "#347252", "#10251b"),
     }
 
     def __init__(self, parent, text: str, command=None, kind: str = "ghost",
                  size: int = 9, weight: str = "normal", padx: int = 12, pady: int = 5,
                  **kwargs):
-        bg, fg, hover = self.KINDS[kind]
-        super().__init__(parent, text=text, bg=bg, fg=fg, font=font(size, weight),
-                         padx=padx, pady=pady, bd=0, cursor="hand2", **kwargs)
+        self._parent_bg = BG
+        try:
+            self._parent_bg = str(parent.cget("bg"))
+        except (tk.TclError, AttributeError):
+            pass
+        super().__init__(parent, bg=self._parent_bg, highlightthickness=0, bd=0,
+                         takefocus=1, cursor="hand2", **kwargs)
         self._command = command
-        self._bg, self._fg, self._hover = bg, fg, hover
+        self._kind = kind if kind in self.KINDS else "ghost"
+        self._text = str(text)
+        self._size = size
+        self._weight = weight
+        self._padx = padx
+        self._pady = pady
         self._enabled = True
+        self._hover = False
+        self._pressed = False
+        self._focus = False
+        self._font = tkfont.Font(family=UI, size=size, weight=weight)
+        self._req_w = 8
+        self._req_h = 8
+        self._actual_w = 0
+        self._actual_h = 0
+        self._resize()
         self.bind("<Button-1>", self._click)
+        self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<Enter>", self._enter)
         self.bind("<Leave>", self._leave)
+        self.bind("<FocusIn>", self._on_focus_in)
+        self.bind("<FocusOut>", self._on_focus_out)
+        self.bind("<Return>", self._click)
+        self.bind("<space>", self._click)
+        self.bind("<Configure>", self._on_configure)
 
-    def _click(self, _event) -> None:
-        if self._enabled and self._command:
-            self._command()
+    def _resize(self) -> None:
+        self._req_w = max(self._font.measure(self._text) + self._padx * 2 + 6, 8)
+        self._req_h = max(self._font.metrics("linespace") + self._pady * 2 + 4, 8)
+        self.configure(width=self._req_w, height=self._req_h)
+        self._redraw()
+
+    def _on_configure(self, event) -> None:
+        if event.width == self._actual_w and event.height == self._actual_h:
+            return
+        self._actual_w = int(event.width)
+        self._actual_h = int(event.height)
+        self._redraw()
+
+    def _redraw(self) -> None:
+        try:
+            self.delete("all")
+        except tk.TclError:
+            return
+        fill, fg, hover, border, hover_border, pressed = self.KINDS[self._kind]
+        if not self._enabled:
+            fill, fg, border = "#111a28", DIM, BORDER
+        elif self._pressed:
+            fill, border = pressed, border
+        elif self._hover:
+            fill, border = hover, hover_border
+        if self._focus and self._enabled:
+            border = ACCENT_HOVER
+        width = self._actual_w if self._actual_w > 1 else self._req_w
+        height = self._actual_h if self._actual_h > 1 else self._req_h
+        radius = min(9.0, height / 2.0)
+        round_rect(self, 1, 1, width - 1, height - 1, radius,
+                   fill=fill, outline=border, width=1)
+        self.create_text(width / 2, height / 2, text=self._text, fill=fg,
+                         font=self._font)
+
+    def cget(self, key):
+        if key == "text":
+            return self._text
+        return super().cget(key)
+
+    def _click(self, _event=None) -> None:
+        if not self._enabled or not self._command:
+            return
+        self._pressed = True
+        self._redraw()
+        try:
+            self.after(90, self._release_press)
+        except tk.TclError:
+            pass
+        self._command()
+
+    def _release_press(self) -> None:
+        self._pressed = False
+        try:
+            if self.winfo_exists():
+                self._redraw()
+        except tk.TclError:
+            pass
+
+    def _on_release(self, _event) -> None:
+        if self._pressed:
+            self._pressed = False
+            self._redraw()
 
     def _enter(self, _event) -> None:
+        self._hover = True
         if self._enabled:
-            self.configure(bg=self._hover)
+            self._redraw()
 
     def _leave(self, _event) -> None:
+        self._hover = False
+        self._pressed = False
         if self._enabled:
-            self.configure(bg=self._bg)
+            self._redraw()
+
+    def _on_focus_in(self, _event) -> None:
+        self._focus = True
+        if self._enabled:
+            self._redraw()
+
+    def _on_focus_out(self, _event) -> None:
+        self._focus = False
+        if self._enabled:
+            self._redraw()
 
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = bool(enabled)
-        if enabled:
-            self.configure(bg=self._bg, fg=self._fg, cursor="hand2")
-        else:
-            self.configure(bg=PANEL, fg=DIM, cursor="arrow")
+        if not self._enabled:
+            self._hover = False
+            self._pressed = False
+        self.configure(cursor="hand2" if self._enabled else "arrow")
+        self._redraw()
 
     def set_text(self, text: str) -> None:
-        self.configure(text=text)
+        self._text = str(text)
+        self._resize()
 
     def set_kind(self, kind: str) -> None:
-        self._bg, self._fg, self._hover = self.KINDS[kind]
-        if self._enabled:
-            self.configure(bg=self._bg, fg=self._fg)
+        if kind in self.KINDS:
+            self._kind = kind
+        self._redraw()
 
 
 class ScrollFrame(tk.Frame):

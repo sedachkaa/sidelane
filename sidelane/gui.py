@@ -11,7 +11,9 @@ from tkinter import messagebox, ttk
 
 from . import config as cfg
 from .friends_dialog import FriendsDialog
+from .invite_dialog import InviteDialog, InvitePrompt
 from .port_picker import PortPicker
+from .single_instance import SingleInstance, show_already_running_message
 from .tunnel import SidelaneEngine, human_bytes
 from .ui import (
     ACCENT, ACCENT_SOFT, ACCENT_TEXT, BG, BORDER, Button, CARD, DIM, FG, GREEN, MONO,
@@ -38,6 +40,11 @@ class App:
         self.active_join: dict | None = None
         self.lobby: dict | None = None
         self.friends_dialog: FriendsDialog | None = None
+        self.invite_dialog: InviteDialog | None = None
+        self.invite_prompt: InvitePrompt | None = None
+        self._invite_status: dict[int, dict] = {}
+        self._pending_invite: dict | None = None
+        self._steam_note = "подключение…"
 
         self._log_lines = 0
         self._closing = False
@@ -76,7 +83,7 @@ class App:
         self.header_role: tk.Label | None = None
         self.header_sub: tk.Label | None = None
 
-        root.title("Sidelane — локальные порты для друзей через Steam")
+        root.title("Sidelane")
         root.geometry("1120x800")
         root.minsize(980, 680)
         root.configure(background=BG)
@@ -85,6 +92,7 @@ class App:
         setup_style()
         self._build_shell()
         self._show_welcome()
+        self._start_tray()
         root.after(60, self._poll)
 
     def _avatar_photo(self, sid: int, size: int) -> tk.PhotoImage | None:
@@ -177,6 +185,7 @@ class App:
         self.share_scroll = None
         self.share_summary = None
         self.configure_btn = None
+        self.invite_btn = None
         self.code_label = None
         self.code_eye = None
         self.code_copy = None
@@ -199,13 +208,14 @@ class App:
         self._reset_view_refs()
         self.lobby = None
         self._code_visible = False
+        self._invite_status = {}
 
         wrap = tk.Frame(self.view, bg=BG)
         wrap.pack(fill="both", expand=True)
         card = tk.Frame(wrap, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         card.pack(anchor="center", expand=True, padx=24, pady=24)
         inner = tk.Frame(card, bg=PANEL)
-        inner.pack(padx=34, pady=20)
+        inner.pack(padx=34, pady=24)
 
         top = tk.Frame(inner, bg=PANEL)
         top.pack(fill="x")
@@ -214,52 +224,42 @@ class App:
         titles.pack(side="left")
         tk.Label(titles, text="Sidelane", bg=PANEL, fg=FG,
                  font=font(24, "bold")).pack(anchor="w")
-        tk.Label(titles, text="Локальные порты для друзей через сеть Steam",
+        tk.Label(titles, text="Локальные порты через Steam",
                  bg=PANEL, fg=MUTED, font=font(9)).pack(anchor="w", pady=(2, 0))
 
-        tk.Frame(inner, bg=BORDER, height=1).pack(fill="x", pady=(12, 12))
-        tk.Label(inner, text="Создайте лобби или войдите в лобби друга", bg=PANEL, fg=FG,
-                 font=font(12, "bold")).pack(anchor="w")
-        tk.Label(inner, text="Хост раздаёт порты своего сервера, а участники подключаются "
-                             "к ним в один клик — без проброса портов и публичного IP.",
-                 bg=PANEL, fg=MUTED, font=font(8), wraplength=520,
-                 justify="left").pack(anchor="w", pady=(3, 10))
+        tk.Frame(inner, bg=BORDER, height=1).pack(fill="x", pady=(14, 14))
 
         create_btn = Button(inner, "Создать лобби", self._on_create_lobby, kind="primary",
-                            size=11, weight="bold", padx=16, pady=9)
+                            size=11, weight="bold", padx=16, pady=10)
         create_btn.pack(fill="x")
-        tk.Label(inner, text="Вы станете хостом: сможете раздавать порты и приглашать друзей.",
-                 bg=PANEL, fg=DIM, font=font(8)).pack(anchor="w", pady=(3, 10))
 
-        tk.Label(inner, text="Войти в лобби по коду", bg=PANEL, fg=MUTED,
-                 font=font(8, "bold")).pack(anchor="w")
+        tk.Label(inner, text="Войти по коду", bg=PANEL, fg=MUTED,
+                 font=font(8, "bold")).pack(anchor="w", pady=(14, 4))
         code_row = tk.Frame(inner, bg=PANEL)
-        code_row.pack(fill="x", pady=(3, 10))
+        code_row.pack(fill="x")
         self.welcome_code_var = tk.StringVar()
         entry = tk.Entry(code_row, textvariable=self.welcome_code_var, bg="#0b1421", fg=FG,
                          insertbackground=FG, relief="flat", highlightthickness=1,
                          highlightbackground=BORDER, highlightcolor=ACCENT,
-                         font=(MONO, 11))
-        entry.pack(side="left", fill="x", expand=True, ipady=6)
+                         font=(MONO, 11), width=24)
+        entry.pack(side="left", fill="x", expand=True, ipady=7)
         entry.bind("<Return>", lambda _e: self._on_join_code())
         join_btn = Button(code_row, "Войти", self._on_join_code, kind="soft", size=9,
-                          weight="bold", padx=16, pady=6)
+                          weight="bold", padx=18, pady=6)
         join_btn.pack(side="left", padx=(8, 0))
 
-        friend_btn = Button(inner, "Войти по другу в лобби", self._open_friends,
+        friend_btn = Button(inner, "Друзья в сети", self._open_friends,
                             kind="ghost", size=10, padx=14, pady=8)
-        friend_btn.pack(fill="x")
-        tk.Label(inner, text="Покажет друзей в сети: у кого открыто лобби — можно войти сразу.",
-                 bg=PANEL, fg=DIM, font=font(8)).pack(anchor="w", pady=(3, 10))
+        friend_btn.pack(fill="x", pady=(12, 0))
 
         self._welcome_error = tk.Label(inner, text="", bg=PANEL, fg=RED, font=font(8),
-                                       wraplength=520, justify="left")
-        self._welcome_error.pack(anchor="w")
+                                       wraplength=420, justify="left")
+        self._welcome_error.pack(anchor="w", pady=(8, 0))
         self._welcome_join = tk.Label(inner, text="", bg=PANEL, fg=ACCENT_TEXT,
-                                      font=(MONO, 8), wraplength=520, justify="left")
+                                      font=(MONO, 8), wraplength=420, justify="left")
         self._welcome_join.pack(anchor="w")
 
-        tk.Frame(inner, bg=BORDER, height=1).pack(fill="x", pady=(12, 8))
+        tk.Frame(inner, bg=BORDER, height=1).pack(fill="x", pady=(14, 10))
         status_row = tk.Frame(inner, bg=PANEL)
         status_row.pack(fill="x")
         self.welcome_dot = tk.Canvas(status_row, width=9, height=9, bg=PANEL,
@@ -291,9 +291,9 @@ class App:
     def _busy(self) -> bool:
         if not self.ready:
             if self._welcome_error is not None:
-                self._set_welcome_error("Steam ещё подключается. Подождите пару секунд…", YELLOW)
+                self._set_welcome_error("Steam ещё подключается…", YELLOW)
             else:
-                messagebox.showinfo("Подождите", "Steam ещё подключается. Пара секунд…",
+                messagebox.showinfo("Sidelane", "Steam ещё подключается…",
                                     parent=self.root)
             return True
         return False
@@ -304,8 +304,7 @@ class App:
         password = ask_password(
             self.root,
             "Создать лобби",
-            "Задайте пароль для входа в лобби. Оставьте поле пустым — лобби будет "
-            "открытым для всех друзей.",
+            "Пароль (необязательно)",
             ok_text="Создать лобби",
             allow_empty=True,
         )
@@ -384,6 +383,7 @@ class App:
         self._clear_view()
         self._reset_view_refs()
         self._code_visible = False
+        self._invite_status = {}
         self._build_lobby_header()
         self._build_sharing_bar()
         body = tk.Frame(self.view, bg=BG)
@@ -433,6 +433,11 @@ class App:
                padx=10, pady=5).pack(side="left", padx=(0, 6))
         Button(actions, "Стоп", self._leave_lobby_click, kind="stop", size=8,
                weight="bold", padx=12, pady=5).pack(side="left", padx=(0, 6))
+        if self.lobby is not None and self.lobby.get("is_host"):
+            self.invite_btn = Button(actions, "Пригласить", self._open_invite,
+                                     kind="primary", size=8, weight="bold",
+                                     padx=12, pady=5)
+            self.invite_btn.pack(side="left", padx=(0, 6))
         Button(actions, "Друзья", self._open_friends, kind="ghost", size=8,
                padx=12, pady=5).pack(side="left")
         tk.Frame(self.view, bg=BORDER, height=1).pack(fill="x", padx=18, pady=(0, 10))
@@ -448,11 +453,8 @@ class App:
                                       font=font(10))
         self.members_count.pack(side="left", padx=(6, 0))
         tk.Frame(panel, bg=BORDER, height=1).pack(fill="x", padx=12)
-        self.members_foot = tk.Label(panel, text="", bg=PANEL, fg=DIM, font=font(8),
-                                     anchor="w", justify="left")
-        self.members_foot.pack(side="bottom", fill="x", padx=14, pady=(0, 10))
         self.members_scroll = ScrollFrame(panel, bg=PANEL)
-        self.members_scroll.pack(fill="both", expand=True, padx=(6, 2), pady=(6, 4))
+        self.members_scroll.pack(fill="both", expand=True, padx=(6, 2), pady=(6, 6))
 
     def _build_chat_panel(self, parent: tk.Frame) -> None:
         panel = tk.Frame(parent, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
@@ -460,8 +462,6 @@ class App:
         head = tk.Frame(panel, bg=PANEL)
         head.pack(fill="x", padx=14, pady=(12, 8))
         tk.Label(head, text="Чат", bg=PANEL, fg=FG, font=font(12, "bold")).pack(side="left")
-        tk.Label(head, text="видят все участники лобби", bg=PANEL, fg=DIM,
-                 font=font(8)).pack(side="right")
         tk.Frame(panel, bg=BORDER, height=1).pack(fill="x", padx=12)
 
         row = tk.Frame(panel, bg=PANEL)
@@ -507,11 +507,7 @@ class App:
         actions.pack(side="right")
         self.configure_btn = Button(actions, "Настроить", self._open_picker,
                                     kind="primary", size=8, weight="bold", padx=12, pady=5)
-        self.configure_btn.pack(side="left", padx=(0, 6))
-        Button(actions, "Трансляция", self._broadcast_info, kind="ghost", size=8,
-               padx=12, pady=5).pack(side="left", padx=(0, 6))
-        Button(actions, "Брандмауэр", self._firewall_info, kind="ghost", size=8,
-               padx=12, pady=5).pack(side="left")
+        self.configure_btn.pack(side="left")
         self.share_scroll = ScrollFrame(bar, bg=PANEL, height=84)
         self.share_scroll.pack(fill="x", padx=(10, 6), pady=(0, 8))
 
@@ -579,10 +575,7 @@ class App:
     def _leave_lobby_click(self) -> None:
         if self.lobby is None:
             return
-        if self.lobby.get("is_host"):
-            question = "Закрыть лобби? Все участники будут отключены, раздача портов остановится."
-        else:
-            question = "Выйти из лобби?"
+        question = "Закрыть лобби?" if self.lobby.get("is_host") else "Выйти из лобби?"
         if messagebox.askyesno("Sidelane", question, parent=self.root):
             self.engine.leave_lobby()
 
@@ -590,45 +583,100 @@ class App:
         info_dialog(
             self.root,
             "Поддержать Sidelane",
-            "Sidelane — бесплатный инструмент для друзей. Поддержка не обязательна: "
-            "лучшая помощь — рассказать о нём друзьям и играть вместе.\n\n"
-            "Если хочется сказать спасибо — просто напишите доброе слово в чат лобби :)",
+            "Sidelane бесплатный. Лучшая поддержка — играть с друзьями :)",
         )
 
-    def _firewall_info(self) -> None:
-        info_dialog(
-            self.root,
-            "Брандмауэр",
-            "Sidelane не требует проброса портов на роутере и правил брандмауэра для "
-            "самого себя: приложение слушает 127.0.0.1, а трафик идёт через сеть Steam.\n\n"
-            "Брандмауэр может понадобиться только серверу игры, если вы раздаёте порт: "
-            "разрешите игре или её серверу входящие подключения в Windows Defender "
-            "Firewall. Для этого нажмите «Пуск» → «Брандмауэр Защитника Windows» → "
-            "«Разрешить взаимодействие с приложением» и добавьте игру.",
-        )
-
-    def _broadcast_info(self, share: dict | None = None) -> None:
-        if self.lobby is None:
+    # ------------------------------------------------------------------ приглашения
+    def _open_invite(self) -> None:
+        if self.lobby is None or not self.lobby.get("is_host"):
             return
-        lobby = self.lobby
-        lines = [f"Хост: {lobby.get('host_name', '?')}"]
-        shares = lobby.get("shares", [])
-        if shares:
-            lines.append("Раздаются порты:")
-            for item in shares:
-                lines.append(f"  • {item['proto'].upper()} {item['port']} — "
-                             f"{item.get('name', '')} (Steam vport {item.get('virtual_port', 0)})")
-        else:
-            lines.append("Порты пока не раздаются.")
-        if share is not None:
-            lines.insert(0, f"Порт {share['proto'].upper()} {share['port']}: "
-                            f"127.0.0.1:{share['port']}")
-        presence = str((self.status or {}).get("presence") or "")
-        if presence:
-            lines.append("")
-            lines.append("Rich presence (виден друзьям в Steam):")
-            lines.append(presence)
-        info_dialog(self.root, "Трансляция", "\n".join(lines))
+        if self._busy():
+            return
+        old = self.invite_dialog
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old.lift()
+                    return
+            except tk.TclError:
+                pass
+            self.invite_dialog = None
+        InviteDialog(self)
+        self.engine.refresh_friends()
+        self.engine.refresh_presence()
+
+    def _refresh_invite_dialog(self) -> None:
+        dlg = self.invite_dialog
+        if dlg is None:
+            return
+        try:
+            if dlg.winfo_exists():
+                dlg.rebuild()
+            else:
+                self.invite_dialog = None
+        except tk.TclError:
+            self.invite_dialog = None
+
+    def _invite_friend(self, sid: int) -> None:
+        if self.lobby is None or not self.lobby.get("is_host"):
+            return
+        if self._busy():
+            return
+        sid = int(sid or 0)
+        if not sid:
+            return
+        self._invite_status[sid] = {"state": "sending"}
+        self._refresh_invite_dialog()
+        self.engine.invite_friend(sid)
+
+    def _friend_name(self, sid: int) -> str:
+        for friend in self.friends:
+            if int(friend.get("id") or 0) == int(sid):
+                return str(friend.get("name") or sid)
+        info = self.presence.get(int(sid)) or {}
+        return str(info.get("name") or sid)
+
+    def _on_invite(self, info: dict) -> None:
+        if self._closing:
+            return
+        host_name = str(info.get("host_name") or self._friend_name(int(info.get("from") or 0)))
+        code = str(info.get("code") or "")
+        self._log("info", f"Приглашение в лобби {code} от {host_name}")
+        if self.lobby is not None:
+            return
+        try:
+            viewable = bool(self.root.winfo_viewable())
+        except tk.TclError:
+            viewable = False
+        if not viewable:
+            self._pending_invite = info
+            if self._tray_icon is not None:
+                self._tray_icon.notify(f"Приглашение в лобби {code} от {host_name}")
+            return
+        self._show_invite_prompt(info)
+
+    def _show_pending_invite(self) -> None:
+        if self._closing or self._pending_invite is None or self.lobby is not None:
+            return
+        try:
+            if not self.root.winfo_viewable():
+                return
+        except tk.TclError:
+            return
+        info = self._pending_invite
+        self._pending_invite = None
+        self._show_invite_prompt(info)
+
+    def _show_invite_prompt(self, info: dict) -> None:
+        old = self.invite_prompt
+        if old is not None:
+            try:
+                if old.winfo_exists():
+                    old._decline()
+            except tk.TclError:
+                pass
+            self.invite_prompt = None
+        InvitePrompt(self, info)
 
     def _open_picker(self) -> None:
         if self.lobby is None or not self.lobby.get("is_host"):
@@ -655,6 +703,7 @@ class App:
         if lobby is None:
             if self.lobby is not None:
                 self.lobby = None
+                self._close_invite_windows()
                 self._show_welcome()
             return
         first = self.lobby is None
@@ -663,6 +712,23 @@ class App:
             self._show_lobby()
         else:
             self._update_lobby()
+        self._refresh_invite_dialog()
+
+    def _close_invite_windows(self) -> None:
+        dlg = self.invite_dialog
+        self.invite_dialog = None
+        if dlg is not None:
+            try:
+                dlg._close()
+            except tk.TclError:
+                pass
+        prompt = self.invite_prompt
+        self.invite_prompt = None
+        if prompt is not None:
+            try:
+                prompt._decline()
+            except tk.TclError:
+                pass
 
     def _update_lobby(self, rebuild_members: bool = False,
                       rebuild_sharing: bool = False) -> None:
@@ -716,15 +782,6 @@ class App:
             try:
                 self.members_count.configure(
                     text=f"({len(members)} / {int(lobby.get('max') or 8)})")
-            except tk.TclError:
-                pass
-        if self.members_foot is not None:
-            text = ("Код лобби — в шапке окна (кнопка «Показать»)." if is_host
-                    else f"Хост лобби: {host_name}")
-            if locked:
-                text += " Лобби под паролем."
-            try:
-                self.members_foot.configure(text=text)
             except tk.TclError:
                 pass
 
@@ -937,9 +994,8 @@ class App:
             if not shares:
                 empty = tk.Frame(inner, bg=PANEL)
                 empty.pack(fill="x", padx=6, pady=10)
-                tk.Label(empty, text="Портов пока нет — нажмите «Настроить», "
-                                     "чтобы выбрать порт игры.",
-                         bg=PANEL, fg=MUTED, font=font(9)).pack(side="left")
+                tk.Label(empty, text="Портов пока нет", bg=PANEL, fg=MUTED,
+                         font=font(9)).pack(side="left")
                 Button(empty, "Добавить порт", self._open_picker, kind="soft", size=8,
                        padx=10, pady=4).pack(side="left", padx=(10, 0))
                 return
@@ -955,9 +1011,6 @@ class App:
                     row, f"127.0.0.1:{share['port']}",
                     f"Адрес 127.0.0.1:{share['port']}",
                 ).pack(side="right", padx=(0, 4), pady=6)
-                Button(row, "Трансляция", lambda s=share: self._broadcast_info(s),
-                       kind="quiet", size=7, padx=8, pady=3).pack(side="right",
-                                                                  padx=(0, 4), pady=6)
             return
 
         active = self.active_join
@@ -1000,8 +1053,8 @@ class App:
         if not shares and not active:
             empty = tk.Frame(inner, bg=PANEL)
             empty.pack(fill="x", padx=6, pady=10)
-            tk.Label(empty, text="Хост пока не раздаёт порты. Они появятся здесь автоматически.",
-                     bg=PANEL, fg=MUTED, font=font(9)).pack(side="left")
+            tk.Label(empty, text="Хост пока не раздаёт порты", bg=PANEL, fg=MUTED,
+                     font=font(9)).pack(side="left")
 
     # ------------------------------------------------------------------ статус и вход
     def _relay_label(self) -> str:
@@ -1013,7 +1066,7 @@ class App:
 
     def _update_footer(self) -> None:
         if not self.ready:
-            dot, text = YELLOW, "Steam: подключение…"
+            dot, text = YELLOW, f"Steam: {self._steam_note}"
         else:
             dot = GREEN if self.relay == 100 else YELLOW
             text = f"Steam: {self.steam_name}"
@@ -1033,7 +1086,7 @@ class App:
             if self.welcome_status is not None and self.welcome_status.winfo_exists():
                 if not self.ready:
                     self.welcome_dot.itemconfigure(self._welcome_dot, fill=YELLOW)
-                    self.welcome_status.configure(text="Steam: подключение…")
+                    self.welcome_status.configure(text=f"Steam: {self._steam_note}")
                 else:
                     dot = GREEN if self.relay == 100 else YELLOW
                     self.welcome_dot.itemconfigure(self._welcome_dot, fill=dot)
@@ -1092,12 +1145,17 @@ class App:
             self._log(event[1], event[2])
         elif kind == "ready":
             info = event[1]
+            reconnected = bool(info.get("reconnected"))
             self.steamid = int(info["steamid"])
             self.steam_name = str(info["name"])
             self.ready = True
+            self._steam_note = "подключение…"
             self.relay = int(info.get("relay") or 0)
-            self._log("ok", f"Steam подключён: {info['name']} ({info['steamid']}), "
-                            f"appid {info['appid']}")
+            if reconnected:
+                self._log("ok", f"Steam переподключён: {info['name']}")
+            else:
+                self._log("ok", f"Steam подключён: {info['name']} ({info['steamid']}), "
+                                f"appid {info['appid']}")
             self._set_welcome_enabled(True)
             self._update_footer()
             self._update_welcome_status()
@@ -1105,19 +1163,57 @@ class App:
                 self._update_header()
             self.engine.refresh_friends()
             self.engine.refresh_presence()
+        elif kind == "steam_waiting":
+            self.ready = False
+            self._steam_note = "ожидание Steam…"
+            self._log("warn", str(event[1]))
+            self._set_welcome_enabled(False)
+            self._update_footer()
+            self._update_welcome_status()
+            if self.lobby is not None:
+                self._update_header()
+        elif kind == "steam_lost":
+            self.ready = False
+            self._steam_note = "переподключение…"
+            self._log("warn", str(event[1]))
+            self._set_welcome_enabled(False)
+            self._update_footer()
+            self._update_welcome_status()
+            if self.lobby is not None:
+                self._update_header()
         elif kind == "friends":
             self.friends = event[1]
             self._refresh_friends_dialog()
+            self._refresh_invite_dialog()
         elif kind == "presence":
             self.presence = event[1]
             self._refresh_friends_dialog()
+            self._refresh_invite_dialog()
         elif kind == "avatars":
             self.avatars = event[1]
             self._avatar_photos = {k: v for k, v in self._avatar_photos.items()
                                    if k[0] in self.avatars}
             self._refresh_friends_dialog()
+            self._refresh_invite_dialog()
             if self.lobby is not None and self.members_scroll is not None:
                 self._rebuild_members()
+        elif kind == "invite":
+            self._on_invite(event[1])
+        elif kind == "invite_sent":
+            info = event[1]
+            sid = int(info.get("steamid") or 0)
+            ok = bool(info.get("ok"))
+            self._invite_status[sid] = {
+                "state": "sent" if ok else "error",
+                "error": str(info.get("error") or ""),
+            }
+            self._refresh_invite_dialog()
+            name = self._friend_name(sid)
+            if ok:
+                self._log("ok", f"Приглашение отправлено: {name}")
+            else:
+                self._log("warn", f"Приглашение не доставлено: {name} — "
+                                  f"{info.get('error') or 'нет ответа'}")
         elif kind == "status":
             self._update_status(event[1])
         elif kind == "lobby":
@@ -1151,9 +1247,8 @@ class App:
         attempt = self._join_attempt
         if attempt is None:
             return
-        subtitle = ("Это лобби закрыто паролем. Введите пароль, который сообщил хост."
-                    if code == "password_required" else
-                    "Неверный пароль. Попробуйте ещё раз или нажмите «Отмена».")
+        subtitle = ("Введите пароль лобби" if code == "password_required"
+                    else "Неверный пароль — попробуйте снова")
         value = ask_password(
             self.root,
             "Пароль лобби",
@@ -1166,7 +1261,7 @@ class App:
         if value is None:
             self._join_attempt = None
             if self._welcome_error is not None:
-                self._set_welcome_error("Вход отменён: нужно знать пароль лобби.", YELLOW)
+                self._set_welcome_error("Вход отменён", YELLOW)
             return
         attempt["password"] = value
         label = attempt.get("code") or str(attempt.get("host_id") or "")
@@ -1211,15 +1306,16 @@ class App:
         except Exception:
             self._tray_icon = None
             return False
-        if not self._tray_notified:
-            self._tray_notified = True
-            self.root.after(450, self._notify_tray)
         return True
 
     def _notify_tray(self) -> None:
         if self._closing or self._tray_icon is None:
             return
-        if not self.root.winfo_viewable():
+        try:
+            viewable = bool(self.root.winfo_viewable())
+        except tk.TclError:
+            viewable = True
+        if not viewable:
             self._tray_icon.notify(
                 "Sidelane свёрнут в трей. Нажмите на значок, чтобы открыть окно.")
 
@@ -1243,13 +1339,14 @@ class App:
             self.root.state("normal")
             self.root.lift()
             self.root.focus_force()
+            self.root.after(120, self._show_pending_invite)
         except tk.TclError:
             pass
 
     def _on_close(self) -> None:
         if self._closing:
             return
-        if self._start_tray():
+        if self._tray_icon is not None or self._start_tray():
             self._hide_to_tray()
         else:
             self._exit_app()
@@ -1261,10 +1358,17 @@ class App:
                 dlg._close()
             except tk.TclError:
                 self.friends_dialog = None
+        self._close_invite_windows()
         try:
             self.root.withdraw()
         except tk.TclError:
             pass
+        if not self._tray_notified:
+            self._tray_notified = True
+            try:
+                self.root.after(250, self._notify_tray)
+            except tk.TclError:
+                pass
 
     def _exit_app(self) -> None:
         if self._closing:
@@ -1287,24 +1391,38 @@ class App:
 
 
 def main(appid: int = 480) -> int:
-    engine = SidelaneEngine(appid=appid)
-    engine.start()
-    root = tk.Tk()
+    instance = SingleInstance()
+    if not instance.acquire():
+        if not instance.signal_existing():
+            show_already_running_message()
+        return 0
+    instance.start_server()
+    engine: SidelaneEngine | None = None
     try:
-        root.iconname("Sidelane")
-    except tk.TclError:
-        pass
-    for cand in (Path(__file__).resolve().parent.parent / "build" / "sidelane.ico",
-                 Path(getattr(sys, "_MEIPASS", ".")) / "sidelane.ico"):
-        if cand.is_file():
+        engine = SidelaneEngine(appid=appid)
+        engine.start()
+        root = tk.Tk()
+        try:
+            root.iconname("Sidelane")
+        except tk.TclError:
+            pass
+        for cand in (Path(__file__).resolve().parent.parent / "build" / "sidelane.ico",
+                     Path(getattr(sys, "_MEIPASS", ".")) / "sidelane.ico"):
+            if cand.is_file():
+                try:
+                    root.iconbitmap(str(cand))
+                    break
+                except tk.TclError:
+                    pass
+        app = App(root, engine)
+        instance.on_show = lambda: app._tray_actions.put("show")
+        try:
+            root.mainloop()
+        finally:
             try:
-                root.iconbitmap(str(cand))
-                break
-            except tk.TclError:
+                engine.shutdown()
+            except Exception:
                 pass
-    App(root, engine)
-    try:
-        root.mainloop()
     finally:
-        engine.shutdown()
+        instance.release()
     return 0

@@ -9,8 +9,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Sidelane Setup")]
 [assembly: AssemblyDescription("Установщик Sidelane")]
 [assembly: AssemblyProduct("Sidelane")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace SidelaneSetup
 {
@@ -63,6 +63,7 @@ namespace SidelaneSetup
         Label pathLabel;
         ProgressBar progress;
         bool finished;
+        bool uninstallDone;
 
         static string InstallDir
         {
@@ -163,6 +164,10 @@ namespace SidelaneSetup
             closeButton.Bounds = new Rectangle(458, 314, 78, 30);
             closeButton.Click += delegate { Close(); };
             Controls.Add(closeButton);
+            FormClosed += delegate
+            {
+                if (uninstallDone) ScheduleSelfDelete();
+            };
 
             if (uninstall)
             {
@@ -181,6 +186,7 @@ namespace SidelaneSetup
                 if (uninstall)
                 {
                     DoUninstall();
+                    ScheduleSelfDelete();
                 }
                 else
                 {
@@ -239,12 +245,24 @@ namespace SidelaneSetup
             string exe = Path.Combine(InstallDir, AppName + ".exe");
             if (File.Exists(exe))
             {
-                try
+                // После завершения старого процесса Windows может освобождать файл
+                // ещё несколько сотен миллисекунд — ждём, а не падаем сразу.
+                bool unlocked = false;
+                for (int attempt = 0; attempt < 25; attempt++)
                 {
-                    using (FileStream probe = File.Open(exe, FileMode.Open, FileAccess.ReadWrite,
-                               FileShare.None)) { }
+                    try
+                    {
+                        using (FileStream probe = File.Open(exe, FileMode.Open, FileAccess.ReadWrite,
+                                   FileShare.None)) { }
+                        unlocked = true;
+                        break;
+                    }
+                    catch (IOException)
+                    {
+                        System.Threading.Thread.Sleep(200);
+                    }
                 }
-                catch (IOException)
+                if (!unlocked)
                 {
                     throw new Exception("Sidelane уже запущен. Закройте его и повторите установку.");
                 }
@@ -268,6 +286,7 @@ namespace SidelaneSetup
             CopySelf(Path.Combine(InstallDir, "uninstall.exe"));
             Step(55);
 
+            int shortcutCode = 0;
             if (steamCheck.Checked)
             {
                 statusLabel.Text = restartCheck.Checked
@@ -281,10 +300,20 @@ namespace SidelaneSetup
                 psi.CreateNoWindow = true;
                 psi.WorkingDirectory = InstallDir;
                 Process proc = Process.Start(psi);
-                if (!proc.WaitForExit(60000))
+                if (proc == null)
+                {
+                    shortcutCode = -1;
+                }
+                else if (!proc.WaitForExit(90000))
                 {
                     try { proc.Kill(); } catch { }
+                    shortcutCode = -1;
                 }
+                else
+                {
+                    shortcutCode = proc.ExitCode;
+                }
+                Log("steam shortcut exit code " + shortcutCode);
             }
             Step(100);
 
@@ -295,7 +324,9 @@ namespace SidelaneSetup
             actionButton.Text = "Закрыть";
             actionButton.Enabled = true;
             closeButton.Enabled = true;
-            statusLabel.Text = "Готово. Ярлык Sidelane — на рабочем столе.";
+            statusLabel.Text = (steamCheck.Checked && shortcutCode != 0)
+                ? "Установлено, но ярлык в Steam не добавлен — добавьте вручную или перезапустите установщик."
+                : "Готово. Ярлык Sidelane — на рабочем столе.";
 
             if (runCheck.Checked)
             {
@@ -323,12 +354,14 @@ namespace SidelaneSetup
                 Step(45);
                 try
                 {
-                    ProcessStartInfo psi = new ProcessStartInfo(exe, "--remove-steam-shortcut --quiet");
+                    string args = (SteamRunning() ? "--restart-remove-steam" : "--remove-steam-shortcut")
+                        + " --quiet";
+                    ProcessStartInfo psi = new ProcessStartInfo(exe, args);
                     psi.UseShellExecute = false;
                     psi.CreateNoWindow = true;
                     psi.WorkingDirectory = InstallDir;
                     Process proc = Process.Start(psi);
-                    if (proc != null && !proc.WaitForExit(30000))
+                    if (proc != null && !proc.WaitForExit(60000))
                     {
                         try { proc.Kill(); } catch { }
                     }
@@ -347,12 +380,24 @@ namespace SidelaneSetup
             Step(100);
 
             finished = true;
+            uninstallDone = true;
             actionButton.Visible = false;
             actionButton.Enabled = false;
             closeButton.Enabled = true;
             closeButton.Text = "Закрыть";
             statusLabel.Text = "Удалено. Папка будет очищена после закрытия окна.";
-            ScheduleSelfDelete();
+        }
+
+        static bool SteamRunning()
+        {
+            try
+            {
+                return Process.GetProcessesByName("steam").Length > 0;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         static void StopApp()
@@ -409,13 +454,14 @@ namespace SidelaneSetup
         void Extract(string resourceName, string target)
         {
             Assembly asm = Assembly.GetExecutingAssembly();
+            string temp = target + ".new";
             using (Stream stream = asm.GetManifestResourceStream(resourceName))
             {
                 if (stream == null)
                 {
                     throw new Exception("В установщике нет встроенного файла " + resourceName);
                 }
-                using (FileStream file = new FileStream(target, FileMode.Create, FileAccess.Write))
+                using (FileStream file = new FileStream(temp, FileMode.Create, FileAccess.Write))
                 {
                     byte[] buffer = new byte[81920];
                     int read;
@@ -424,6 +470,17 @@ namespace SidelaneSetup
                         file.Write(buffer, 0, read);
                     }
                 }
+            }
+            // Сначала пишем во временный файл: при обрыве старый Sidelane.exe остаётся целым.
+            try
+            {
+                if (File.Exists(target)) File.Delete(target);
+                File.Move(temp, target);
+            }
+            catch
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                throw;
             }
         }
 
@@ -485,12 +542,14 @@ namespace SidelaneSetup
                 @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Sidelane"))
             {
                 key.SetValue("DisplayName", "Sidelane");
-                key.SetValue("DisplayVersion", "1.0.0");
+                key.SetValue("DisplayVersion", "1.1.0");
                 key.SetValue("Publisher", "Sidelane");
                 key.SetValue("InstallLocation", InstallDir);
                 key.SetValue("DisplayIcon", "\"" + exe + "\",0");
                 key.SetValue("UninstallString",
                     "\"" + Path.Combine(InstallDir, "uninstall.exe") + "\" --uninstall");
+                key.SetValue("QuietUninstallString",
+                    "\"" + Path.Combine(InstallDir, "uninstall.exe") + "\" --uninstall --silent");
                 key.SetValue("NoModify", 1, RegistryValueKind.DWord);
                 key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
             }
@@ -500,9 +559,16 @@ namespace SidelaneSetup
         {
             try
             {
-                string self = Assembly.GetExecutingAssembly().Location;
-                string command = "/c ping 127.0.0.1 -n 4 > nul & del /f /q \"" + self
-                    + "\" & rmdir /s /q \"" + InstallDir + "\"";
+                string self = Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
+                string dir = Path.GetFullPath(InstallDir);
+                string prefix = dir.TrimEnd('\\') + "\\";
+                // Удаляем сам установщик, только если он лежит в папке Sidelane
+                // (запуск Setup.exe --uninstall из «Загрузок» не должен его съедать).
+                string selfPart = self.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                    ? "del /f /q \"" + self + "\" & "
+                    : "";
+                string command = "/c ping 127.0.0.1 -n 4 > nul & " + selfPart
+                    + "rmdir /s /q \"" + dir + "\"";
                 ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", command);
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;

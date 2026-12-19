@@ -26,6 +26,7 @@ import hmac
 import json
 import queue
 import socket
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -54,6 +55,8 @@ FRIENDS_EVERY = 20.0
 RELAY_WAIT_LIMIT = 10.0
 
 LOBBY_VPORT = 10000
+INVITE_VPORT = 10001
+SHARE_VPORT_BASE = 10100
 LOBBY_MAX = 8
 PRESENCE_LIMIT = 240
 STEAMID_BASE = 76561197960265728
@@ -216,6 +219,27 @@ def _password_digest(value: str) -> bytes:
     return hashlib.sha256(str(value or "").encode("utf-8")).digest()
 
 
+def _steam_client_logged_in() -> bool:
+    """Готов ли клиент Steam принять SteamAPI_Init (пользователь вошёл в аккаунт)."""
+    if sys.platform != "win32":
+        return True
+    try:
+        import winreg
+    except ImportError:
+        return True
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Valve\Steam\ActiveProcess") as key:
+            value, _kind = winreg.QueryValueEx(key, "ActiveUser")
+            return int(value) != 0
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 class SidelaneEngine(threading.Thread):
     """Поток-движок. Общается с UI через очереди cmds / events."""
 
@@ -239,12 +263,21 @@ class SidelaneEngine(threading.Thread):
         self.lobby_listen_handle: int | None = None
         self.lobby_conns: dict[int, dict] = {}
         self._pending_lobby_join: dict | None = None
+        self._member_join_info: dict | None = None
         self._banned: set[int] = set()
         self._chat_seq = 0
         self._lobby_stats_at = 0.0
         self._lobby_ping_at = 0.0
         self.peer_up: dict[int, int] = {}
         self.peer_down: dict[int, int] = {}
+
+        # приглашения в лобби
+        self.invite_listen_handle: int | None = None
+        self._invite_conns: dict[int, dict] = {}
+
+        self._restore_snapshot: dict | None = None
+        self._had_ready = False
+        self._last_alive_check = 0.0
 
         self._stop = threading.Event()
         self._last_status = 0.0
@@ -325,53 +358,302 @@ class SidelaneEngine(threading.Thread):
     def lobby_kick(self, steamid: int, ban: bool = False) -> None:
         self.cmd("lobby_kick", steamid=int(steamid or 0), ban=bool(ban))
 
+    def invite_friend(self, steamid: int) -> None:
+        self.cmd("lobby_invite", steamid=int(steamid or 0))
+
     def shutdown(self) -> None:
         self.cmd("shutdown")
 
     # ------------------------------------------------------------------ поток
     def run(self) -> None:
-        try:
-            self.net = SteamNet(appid=self.appid)
-            self.net.init()
-        except SteamError as exc:
-            self.events.put(("fatal", str(exc)))
-            return
-        except Exception as exc:  # noqa: BLE001
-            self.events.put(("fatal", f"Не удалось инициализировать Steam: {exc}"))
-            return
-
-        self.events.put((
-            "ready",
-            {
+        while not self._stop.is_set():
+            if not self._connect_steam_session():
+                break
+            if self._stop.is_set():
+                break
+            info = {
                 "steamid": self.net.my_steamid,
                 "name": self.net.my_name,
                 "appid": self.appid,
                 "relay": self.net.relay_status(),
                 "code": lobby_code_for(self.net.my_steamid),
-            },
-        ))
-        try:
-            while not self._stop.is_set():
-                self.net.poll()
-                self._drain_commands()
-                self._activate_pending_join()
-                self._activate_pending_lobby()
-                self._step()
-                self._maybe_refresh_friends()
-                self._maybe_publish_presence()
-                self._read_friend_presence()
-                self._publish_status()
-                time.sleep(0.004)
-        except Exception as exc:  # noqa: BLE001
-            self.events.put(("log", "error", f"Движок упал: {exc}"))
-        finally:
-            self._teardown_all()
+                "reconnected": self._had_ready,
+            }
+            self._had_ready = True
+            self.events.put(("ready", info))
+            self._restore_after_reconnect()
+
+            lost_reason: str | None = None
             try:
-                if self.net:
-                    self.net.clear_presence()
-                    self.net.shutdown()
+                while not self._stop.is_set():
+                    now = time.monotonic()
+                    if now - self._last_alive_check >= 0.25:
+                        self._last_alive_check = now
+                        if not self._steam_alive():
+                            lost_reason = "Соединение со Steam потеряно"
+                            break
+                    self.net.poll()
+                    self._drain_commands()
+                    if self._stop.is_set():
+                        break
+                    now = time.monotonic()
+                    self._activate_pending_join()
+                    self._activate_pending_lobby()
+                    self._step()
+                    self._maybe_refresh_friends()
+                    self._maybe_publish_presence()
+                    self._read_friend_presence()
+                    self._publish_status()
+                    time.sleep(0.004)
+            except Exception as exc:  # noqa: BLE001
+                lost_reason = f"Движок упал: {exc}"
+                self.events.put(("log", "error", lost_reason))
+
+            if self._stop.is_set():
+                break
+
+            # Steam перезапустился / соединение потеряно — сохраняем состояние и переподключаемся
+            reason = lost_reason or "Steam недоступен"
+            self.events.put(("steam_lost", reason))
+            self.log("warn", "Steam перезапущен или недоступен — переподключаюсь…")
+            self._capture_reconnect_snapshot()
+            try:
+                self._teardown_all()
+            except Exception as exc:  # noqa: BLE001
+                self.events.put(("log", "error", f"Ошибка очистки: {exc}"))
+            self._shutdown_net()
+
+        self._teardown_all()
+        self._shutdown_net()
+
+    def _connect_steam_session(self) -> bool:
+        """Инициализация Steam с ожиданием, пока клиент Steam не будет запущен."""
+        waiting_announced = False
+        while not self._stop.is_set():
+            if not _steam_client_logged_in():
+                if not waiting_announced:
+                    waiting_announced = True
+                    self.events.put(("steam_waiting", "Ожидание клиента Steam…"))
+                    self.log("warn", "Steam недоступен — жду и пробую снова…")
+                self._sleep_draining(1.0)
+                continue
+            net = SteamNet(appid=self.appid)
+            try:
+                net.init(fresh_copy=self._had_ready)
+                if self._had_ready and not self._wait_steam_stable(net, 2.0):
+                    try:
+                        net.shutdown()
+                    except Exception:
+                        pass
+                    if self._stop.is_set():
+                        return False
+                    if not waiting_announced:
+                        waiting_announced = True
+                        self.events.put(("steam_waiting", "Ожидание клиента Steam…"))
+                        self.log("warn", "Steam ещё не готов — жду и пробую снова…")
+                    self._sleep_draining(1.0)
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    net.shutdown()
+                except Exception:
+                    pass
+                if isinstance(exc, SteamError) and "Не найден steam_api64.dll" in str(exc):
+                    self.events.put(("fatal", str(exc)))
+                    return False
+                message = (str(exc) if isinstance(exc, SteamError)
+                           else f"Не удалось инициализировать Steam: {exc}")
+                if not waiting_announced:
+                    waiting_announced = True
+                    self.events.put(("steam_waiting", message))
+                    self.log("warn", "Steam недоступен — жду и пробую снова…")
+                self._sleep_draining(2.0)
+                continue
+            self.net = net
+            self.invite_listen_handle = None
+            self._ensure_invite_listener()
+            return True
+        return False
+
+    def _wait_steam_stable(self, net: SteamNet, seconds: float) -> bool:
+        """Переподключение засчитываем, только если Steam стабилен пару секунд."""
+        deadline = time.monotonic() + seconds
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            try:
+                if not net.is_steam_running():
+                    return False
+                net.poll()
             except Exception:
+                return False
+            self._drain_commands_disconnected()
+            time.sleep(0.1)
+        return not self._stop.is_set()
+
+    def _sleep_draining(self, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            self._drain_commands_disconnected()
+            time.sleep(0.05)
+
+    def _drain_commands_disconnected(self) -> None:
+        while True:
+            try:
+                name, kwargs = self.cmds.get_nowait()
+            except queue.Empty:
+                return
+            if name == "shutdown":
+                self._stop.set()
+            elif name in ("lobby_create", "lobby_join", "lobby_join_code"):
+                self._lobby_error("Steam ещё не подключён — подождите…")
+            elif name in ("share", "join"):
+                self.log("warn", "Steam ещё не подключён — подождите…")
+
+    def _steam_alive(self) -> bool:
+        if self.net is None:
+            return False
+        check = getattr(self.net, "is_steam_running", None)
+        if check is None:
+            return True
+        try:
+            return bool(check())
+        except Exception:
+            return False
+
+    def _shutdown_net(self) -> None:
+        net = self.net
+        self.net = None
+        self.lobby_listen_handle = None
+        self.invite_listen_handle = None
+        if net is None:
+            return
+        try:
+            if getattr(net, "connected", False):
+                net.clear_presence()
+        except Exception:
+            pass
+        try:
+            net.shutdown()
+        except Exception:
+            pass
+
+    def _capture_reconnect_snapshot(self) -> None:
+        snap: dict = {
+            "shares": [],
+            "host_lobby": None,
+            "lobby_member": None,
+            "pending_lobby_join": None,
+            "join": None,
+        }
+        for share in self.shares.values():
+            snap["shares"].append({
+                "proto": share.proto,
+                "port": share.port,
+                "friends_only": share.friends_only,
+            })
+        lobby = self.lobby
+        if lobby is not None:
+            if lobby.get("is_host"):
+                snap["host_lobby"] = {
+                    "password_hash": lobby.get("password_hash") or b"",
+                    "messages": [dict(m) for m in lobby.get("messages", [])],
+                    "host_name": lobby.get("host_name") or "",
+                }
+            else:
+                info = self._member_join_info or {}
+                snap["lobby_member"] = {
+                    "host_id": int(lobby.get("host_id") or info.get("host_id") or 0),
+                    "code": str(lobby.get("code") or info.get("code") or ""),
+                    "host_name": str(lobby.get("host_name") or info.get("host_name") or ""),
+                    "password": str(info.get("password") or ""),
+                }
+        elif self._pending_lobby_join is not None:
+            snap["pending_lobby_join"] = dict(self._pending_lobby_join)
+        if self.pending_join is not None:
+            snap["join"] = dict(self.pending_join)
+        elif self.join is not None:
+            j = self.join
+            snap["join"] = {
+                "proto": j.proto,
+                "port": j.port,
+                "friend": j.friend,
+                "virtual_port": j.virtual_port,
+                "ip_target": j.ip_target,
+                "bind": "127.0.0.1",
+                "local_port": j.local_port,
+            }
+        self._restore_snapshot = snap
+
+    def _restore_after_reconnect(self) -> None:
+        snap = self._restore_snapshot
+        self._restore_snapshot = None
+        self._last_alive_check = time.monotonic()
+        self._last_friends = 0.0
+        self._last_presence = 0.0
+        self._last_presence_read = 0.0
+        self._friends_pending = True
+        self._presence_value = ""
+        self._presence_sent = None
+        if not snap:
+            return
+        host_lobby = snap.get("host_lobby")
+        if host_lobby is not None:
+            self._restore_host_lobby(host_lobby)
+        for item in snap.get("shares") or []:
+            try:
+                self._start_share(dict(item))
+            except Exception as exc:  # noqa: BLE001
+                self.log("error", f"Не удалось восстановить раздачу: {exc}")
+        if host_lobby is None:
+            member = snap.get("lobby_member")
+            pending = snap.get("pending_lobby_join")
+            if member is not None:
+                self._start_join_lobby(dict(member))
+            elif pending is not None:
+                self._pending_lobby_join = dict(pending)
+                self._activate_pending_lobby()
+        join_cfg = snap.get("join")
+        if join_cfg is not None:
+            try:
+                self._start_join(dict(join_cfg))
+            except Exception as exc:  # noqa: BLE001
+                self.log("error", f"Не удалось восстановить подключение: {exc}")
+
+    def _restore_host_lobby(self, info: dict) -> None:
+        if self.lobby is not None or self.transport != "p2p" or self.net is None:
+            return
+        code = lobby_code_for(self.net.my_steamid)
+        if not code:
+            return
+        try:
+            handle = self.net.listen_p2p(LOBBY_VPORT)
+        except SteamError as exc:
+            self._lobby_error(f"Не удалось восстановить лобби: {exc}")
+            return
+        self.lobby_listen_handle = handle
+        self._banned.clear()
+        self._chat_seq = 0
+        messages = [dict(m) for m in (info.get("messages") or [])]
+        for m in messages:
+            try:
+                self._chat_seq = max(self._chat_seq, int(m.get("id") or 0))
+            except (TypeError, ValueError):
                 pass
+        self.lobby = {
+            "code": code,
+            "host_id": self.net.my_steamid,
+            "host_name": self.net.my_name,
+            "is_host": True,
+            "password_hash": info.get("password_hash") or b"",
+            "members": [{"id": self.net.my_steamid, "name": self.net.my_name, "host": True}],
+            "shares": [],
+            "messages": messages,
+        }
+        self.log("ok", "Лобби восстановлено после перезапуска Steam")
+        restored_note = "Steam перезапущен — лобби восстановлено"
+        if not messages or messages[-1].get("text") != restored_note:
+            self._add_system_message(restored_note)
+        self._sync_lobby(broadcast=False)
+        self._publish_status(force=True)
 
     def _drain_commands(self) -> None:
         while True:
@@ -409,6 +691,8 @@ class SidelaneEngine(threading.Thread):
                 elif name == "lobby_kick":
                     self._lobby_kick(int(kwargs.get("steamid") or 0),
                                      bool(kwargs.get("ban")))
+                elif name == "lobby_invite":
+                    self._lobby_invite(int(kwargs.get("steamid") or 0))
                 elif name == "shutdown":
                     self._stop.set()
                     self.events.put(("stopped", "выход"))
@@ -818,6 +1102,7 @@ class SidelaneEngine(threading.Thread):
     def _clear_lobby_local(self) -> None:
         self.lobby = None
         self._pending_lobby_join = None
+        self._member_join_info = None
         self._stop_join(quiet=True)
         self._publish_presence(force=True)
         self._emit_lobby()
@@ -875,6 +1160,7 @@ class SidelaneEngine(threading.Thread):
             "relay_warned": False,
             "created": time.monotonic(),
         }
+        self._member_join_info = None
         self._activate_pending_lobby()
 
     def _start_join_lobby_code(self, kwargs: dict) -> None:
@@ -925,6 +1211,7 @@ class SidelaneEngine(threading.Thread):
             self._lobby_error(str(exc))
             return
         self._pending_lobby_join = None
+        self._member_join_info = dict(cfg)
         self.lobby_conns[conn] = {
             "role": "member", "peer": cfg["host_id"], "name": self.net.my_name,
             "buf": bytearray(), "out": bytearray(), "joined": False,
@@ -939,6 +1226,7 @@ class SidelaneEngine(threading.Thread):
 
     def _leave_lobby(self, quiet: bool = False) -> None:
         self._pending_lobby_join = None
+        self._member_join_info = None
         if self.lobby is None:
             for conn in list(self.lobby_conns):
                 self._close_lobby_conn(conn, "leave")
@@ -1005,6 +1293,207 @@ class SidelaneEngine(threading.Thread):
             self._add_system_message(f"{name} исключён" + (" и забанен" if ban else ""))
             self._sync_lobby()
 
+    # ------------------------------------------------------------- приглашения
+    def _ensure_invite_listener(self) -> None:
+        if (self.transport != "p2p" or self.net is None
+                or self.invite_listen_handle is not None):
+            return
+        try:
+            self.invite_listen_handle = self.net.listen_p2p(INVITE_VPORT)
+        except SteamError as exc:
+            self.invite_listen_handle = None
+            self.log("warn", f"Приглашения недоступны: {exc}")
+
+    def _lobby_invite(self, steamid: int) -> None:
+        if not self.lobby or not self.lobby.get("is_host") or self.net is None:
+            return
+        if not steamid or steamid == self.net.my_steamid:
+            return
+        lobby = self.lobby
+        payload = {
+            "type": "invite",
+            "code": lobby["code"],
+            "host_id": int(lobby["host_id"]),
+            "host_name": str(lobby.get("host_name") or self.net.my_name),
+            "locked": bool(lobby.get("password_hash") or lobby.get("locked")),
+        }
+        text = f"Sidelane: приглашаю в лобби {lobby['code']}"
+        if payload["locked"]:
+            text += " (под паролем)"
+        sender = getattr(self.net, "send_friend_message", None)
+        if sender is not None:
+            try:
+                sender(int(steamid), text)
+            except Exception:
+                pass
+        if self.transport != "p2p":
+            self.events.put(("invite_sent", {"steamid": int(steamid), "ok": True,
+                                             "error": ""}))
+            return
+        try:
+            conn = self.net.connect_p2p(int(steamid), INVITE_VPORT)
+        except SteamError as exc:
+            self.events.put(("invite_sent", {"steamid": int(steamid), "ok": False,
+                                             "error": str(exc)}))
+            self.log("warn", f"Не удалось пригласить {self.net.name_of(int(steamid))}: {exc}")
+            return
+        info = {
+            "role": "outgoing",
+            "peer": int(steamid),
+            "buf": bytearray(),
+            "out": bytearray(),
+            "created": time.monotonic(),
+            "sent": False,
+            "failed": False,
+            "close_at": None,
+        }
+        info["out"] += (json.dumps(payload, ensure_ascii=False,
+                                   separators=(",", ":")) + "\n").encode("utf-8")
+        self._invite_conns[conn] = info
+        self.log("info", f"Приглашаю {self.net.name_of(int(steamid))} в лобби…")
+
+    def _on_invite_incoming(self, conn: int, peer: int) -> None:
+        if self.net is None:
+            return
+        if peer and not self.net.is_friend(peer):
+            self.net.close(conn, linger=False)
+            return
+        self._invite_conns[conn] = {
+            "role": "incoming",
+            "peer": int(peer),
+            "buf": bytearray(),
+            "out": bytearray(),
+            "created": time.monotonic(),
+            "sent": False,
+            "failed": False,
+            "close_at": None,
+        }
+
+    def _close_invite_conn(self, conn: int, reason: str = "", linger: bool = True) -> None:
+        info = self._invite_conns.pop(conn, None)
+        if info is None:
+            return
+        if self.net is not None:
+            try:
+                self.net.close(conn, linger=linger)
+            except Exception:
+                pass
+
+    def _invite_failed(self, info: dict, reason: str) -> None:
+        if info.get("failed") or info.get("sent"):
+            return
+        info["failed"] = True
+        sid = int(info.get("peer") or 0)
+        self.events.put(("invite_sent", {"steamid": sid, "ok": False, "error": reason}))
+        name = self.net.name_of(sid) if self.net is not None else str(sid)
+        self.log("warn", f"Приглашение для {name} не доставлено: {reason}")
+
+    def _flush_invite(self, conn: int, info: dict) -> None:
+        if not info["out"] or self.net is None:
+            return
+        if self.net.state(conn) != CONN_CONNECTED:
+            return
+        out = info["out"]
+        while out:
+            chunk = bytes(out[:4096])
+            code = self.net.send(conn, chunk, SEND_RELIABLE_NO_NAGLE)
+            if code == 25:
+                break
+            if code != 1:
+                if info["role"] == "outgoing":
+                    self._invite_failed(info, "не удалось отправить")
+                self._close_invite_conn(conn, "не удалось отправить")
+                return
+            del out[:len(chunk)]
+        if info["role"] == "outgoing" and not out and not info.get("sent"):
+            info["sent"] = True
+            info["close_at"] = time.monotonic() + 0.6
+            sid = int(info.get("peer") or 0)
+            self.events.put(("invite_sent", {"steamid": sid, "ok": True, "error": ""}))
+            name = self.net.name_of(sid) if self.net is not None else str(sid)
+            self.log("ok", f"Приглашение отправлено: {name}")
+
+    def _drain_invite_inbox(self, conn: int, info: dict) -> None:
+        if self.net is None:
+            return
+        try:
+            messages = self.net.receive(conn)
+        except Exception:
+            messages = None
+        if messages is None:
+            return
+        for raw in messages:
+            info["buf"] += raw
+            if len(info["buf"]) > 64 * 1024:
+                self._close_invite_conn(conn, "слишком много данных")
+                return
+            while True:
+                pos = info["buf"].find(b"\n")
+                if pos < 0:
+                    break
+                line = bytes(info["buf"][:pos])
+                del info["buf"][:pos + 1]
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if info["role"] == "incoming" and obj.get("type") == "invite":
+                    code = str(obj.get("code") or "").strip().upper()
+                    try:
+                        host_id = int(obj.get("host_id") or 0)
+                    except (TypeError, ValueError):
+                        host_id = 0
+                    if not code or not host_id:
+                        continue
+                    host_name = _clean_text(obj.get("host_name"), 40)
+                    from_id = int(info.get("peer") or 0)
+                    info["close_at"] = time.monotonic() + 0.2
+                    invite = {
+                        "code": code,
+                        "host_id": host_id,
+                        "host_name": host_name,
+                        "locked": bool(obj.get("locked")),
+                        "from": from_id,
+                    }
+                    who = host_name or (self.net.name_of(from_id) if self.net else str(from_id))
+                    self.log("info", f"Приглашение в лобби {code} от {who}")
+                    self.events.put(("invite", invite))
+
+    def _step_invites(self) -> None:
+        if not self._invite_conns or self.net is None:
+            return
+        now = time.monotonic()
+        for conn, info in list(self._invite_conns.items()):
+            if conn not in self._invite_conns:
+                continue
+            state = self.net.state(conn)
+            if state == CONN_INVALID or state in TERMINAL_STATES:
+                self._drain_invite_inbox(conn, info)
+                if conn in self._invite_conns:
+                    if info["role"] == "outgoing":
+                        self._invite_failed(info, "друг не принял приглашение")
+                    self._close_invite_conn(conn, linger=False)
+                continue
+            if state != CONN_CONNECTED:
+                if now - info.get("created", now) > 12.0:
+                    if info["role"] == "outgoing":
+                        self._invite_failed(info, "нет ответа")
+                    self._close_invite_conn(conn, linger=False)
+                continue
+            self._flush_invite(conn, info)
+            if conn not in self._invite_conns:
+                continue
+            self._drain_invite_inbox(conn, info)
+            if conn not in self._invite_conns:
+                continue
+            close_at = info.get("close_at")
+            if close_at is not None and now >= close_at:
+                self._close_invite_conn(conn, linger=True)
+
     def _add_chat_message(self, sid: int, name: str, text: str) -> None:
         if not self.lobby:
             return
@@ -1064,8 +1553,8 @@ class SidelaneEngine(threading.Thread):
             last_error: Exception | None = None
             for _ in range(8):
                 self._vport_seq += 1
-                virtual_port = 10000 + self._vport_seq
-                if virtual_port == LOBBY_VPORT:
+                virtual_port = SHARE_VPORT_BASE + self._vport_seq
+                if virtual_port in (LOBBY_VPORT, INVITE_VPORT):
                     continue
                 try:
                     handle = self.net.listen_p2p(virtual_port)
@@ -1224,6 +1713,8 @@ class SidelaneEngine(threading.Thread):
     def _teardown_all(self) -> None:
         if self.lobby is not None or self._pending_lobby_join is not None:
             self._leave_lobby(quiet=True)
+        for conn in list(self._invite_conns):
+            self._close_invite_conn(conn, linger=False)
         for key in list(self.shares):
             self._stop_share(key, quiet=True)
         self._stop_join(quiet=True)
@@ -1254,6 +1745,7 @@ class SidelaneEngine(threading.Thread):
             self._on_closed(conn, code)
 
         self._step_lobby()
+        self._step_invites()
 
         if self.join is not None:
             if self.join.proto == "tcp":
@@ -1282,6 +1774,9 @@ class SidelaneEngine(threading.Thread):
 
     def _on_incoming(self, conn: int, peer: int) -> None:
         handle = self.net.listen_of(conn)
+        if self.invite_listen_handle is not None and handle == self.invite_listen_handle:
+            self._on_invite_incoming(conn, peer)
+            return
         if self.lobby_listen_handle is not None and handle == self.lobby_listen_handle:
             self._on_lobby_incoming(conn, peer)
             return

@@ -39,8 +39,6 @@ class FriendsDialog(tk.Toplevel):
                  font=font(16, "bold")).pack(side="left")
         Button(head, "Обновить", self._refresh, kind="quiet", size=8,
                padx=10, pady=4).pack(side="right")
-        tk.Label(self, text="Войдите в лобби друга или подключитесь к порту, который он раздаёт.",
-                 bg=BG, fg=MUTED, font=font(8)).pack(anchor="w", padx=20)
 
         self.scroll = ScrollFrame(self, bg=BG)
         self.scroll.pack(fill="both", expand=True, padx=14, pady=(10, 6))
@@ -78,7 +76,7 @@ class FriendsDialog(tk.Toplevel):
         if not friends:
             box = tk.Frame(self.scroll.inner, bg=BG)
             box.pack(fill="x", pady=50)
-            tk.Label(box, text="Жду список друзей Steam…", bg=BG, fg=MUTED,
+            tk.Label(box, text="Загружаю друзей Steam…", bg=BG, fg=MUTED,
                      font=font(10)).pack()
             self.foot.configure(text="")
             return
@@ -87,8 +85,6 @@ class FriendsDialog(tk.Toplevel):
             box.pack(fill="x", pady=50)
             tk.Label(box, text="Никто из друзей не запустил Sidelane", bg=BG, fg=MUTED,
                      font=font(10)).pack()
-            tk.Label(box, text="Попросите друга запустить Sidelane через Steam — он появится здесь.",
-                     bg=BG, fg=DIM, font=font(8)).pack(pady=(4, 0))
             parts = []
             if online:
                 parts.append(f"В сети: {len(online)}")
@@ -140,8 +136,8 @@ class FriendsDialog(tk.Toplevel):
                 tk.Label(texts, text=f"Раздаёт портов напрямую: {len(shares)}",
                          bg=PANEL, fg=ACCENT_TEXT, font=font(8)).pack(anchor="w", pady=(2, 0))
             elif info is not None and info.get("sidelane"):
-                tk.Label(texts, text="Sidelane запущен, лобби не создано",
-                         bg=PANEL, fg=MUTED, font=font(8)).pack(anchor="w", pady=(2, 0))
+                tk.Label(texts, text="Sidelane запущен", bg=PANEL, fg=MUTED,
+                         font=font(8)).pack(anchor="w", pady=(2, 0))
             else:
                 tk.Label(texts, text="Sidelane не запущен", bg=PANEL, fg=DIM,
                          font=font(8)).pack(anchor="w", pady=(2, 0))
@@ -173,8 +169,6 @@ class FriendsDialog(tk.Toplevel):
         if len(friends) > len(online):
             parts.append(f"не в сети: {len(friends) - len(online)}")
         text = " · ".join(parts)
-        if in_lobby:
-            text += " · вы уже в лобби — сначала нажмите «Стоп»"
         self.foot.configure(text=text)
 
     def _join_lobby(self, sid: int, lobby: dict) -> None:

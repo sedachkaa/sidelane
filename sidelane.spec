@@ -4,7 +4,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[('vendor/steam_api64.dll', '.')],
-    datas=[('steam_appid.txt', '.'), ('README.md', '.')],
+    datas=[('steam_appid.txt', '.'), ('README.md', '.'), ('build/sidelane.ico', '.')],
     hiddenimports=['pystray', 'pystray._win32', 'pystray._util.win32', 'PIL.Image', 'PIL.ImageDraw'],
     hookspath=[],
     hooksconfig={},

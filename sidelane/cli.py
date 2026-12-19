@@ -100,8 +100,29 @@ def _run_console(engine: SidelaneEngine) -> int:
                 print(f"[{stamp}] {event[2]}", flush=True)
             elif kind == "ready":
                 info = event[1]
-                print(f"Steam: {info['name']} ({info['steamid']}), appid {info['appid']}", flush=True)
+                if info.get("reconnected"):
+                    print(f"Steam: переподключён ({info['name']})", flush=True)
+                else:
+                    print(f"Steam: {info['name']} ({info['steamid']}), appid {info['appid']}", flush=True)
                 engine.refresh_friends()
+            elif kind == "steam_waiting":
+                print("Steam недоступен — жду запуск клиента Steam…", flush=True)
+            elif kind == "steam_lost":
+                print("Соединение со Steam потеряно — переподключаюсь…", flush=True)
+            elif kind == "invite":
+                inv = event[1]
+                who = inv.get("host_name") or str(inv.get("from") or "?")
+                lock = " (под паролем)" if inv.get("locked") else ""
+                print(f"Приглашение в лобби {inv.get('code')} от {who}{lock}", flush=True)
+            elif kind == "invite_sent":
+                inv = event[1]
+                if inv.get("ok"):
+                    print(f"Приглашение отправлено: {inv.get('steamid')}", flush=True)
+                else:
+                    print(f"Приглашение не доставлено: {inv.get('error') or 'нет ответа'}",
+                          flush=True)
+            elif kind == "lobby_error":
+                print("Лобби: " + str(event[1]), flush=True)
             elif kind == "friends":
                 names = ", ".join(f["name"] for f in event[1] if f["state"])[:220]
                 if names:

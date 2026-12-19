@@ -304,7 +304,10 @@ def add_shortcut(name: str = SHORTCUT_NAME, steam_dir: Path | None = None) -> tu
     for key, item in root.items():
         if matches(item):
             item.update(_entry(0, name, exe, start_dir, options))
-            _write_shortcuts(path, root)
+            try:
+                _write_shortcuts(path, root)
+            except OSError as exc:
+                return False, f"Не смог записать shortcuts.vdf: {exc}"
             return True, ("Ярлык Sidelane обновлён в библиотеке Steam. "
                           "Если Steam был открыт — полностью перезапустите его.")
     root[_next_index(root)] = _entry(0, name, exe, start_dir, options)
@@ -356,24 +359,30 @@ def restart_steam(add: bool = True, remove: bool = False) -> tuple[bool, str]:
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except OSError as exc:
             return False, f"Не смог закрыть Steam: {exc}"
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline and steam_running():
             time.sleep(0.4)
+        if steam_running():
+            return False, "Steam не закрылся за 30 секунд — закройте его вручную и повторите."
 
-    if remove:
-        ok, message = remove_shortcut()
-    else:
-        ok, message = add_shortcut()
-    if not ok:
-        return ok, message
+    ok = False
+    message = ""
+    try:
+        if remove:
+            ok, message = remove_shortcut()
+        else:
+            ok, message = add_shortcut()
+    finally:
+        # Steam нужно вернуть, даже если записать ярлык не удалось.
+        if was_running:
+            try:
+                subprocess.Popen([str(exe)], close_fds=True)
+            except OSError:
+                pass
 
-    if was_running:
-        try:
-            subprocess.Popen([str(exe)], close_fds=True)
-        except OSError:
-            pass
+    if ok and was_running:
         message += " Steam перезапущен."
-    return True, message
+    return ok, message
 
 
 def main(argv: list[str] | None = None) -> int:
