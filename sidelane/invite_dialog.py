@@ -5,8 +5,8 @@ from __future__ import annotations
 import tkinter as tk
 
 from .ui import (
-    ACCENT, ACCENT_SOFT, ACCENT_TEXT, BG, BORDER, Button, DIM, FG, GREEN, MUTED,
-    PANEL, PANEL_2, ScrollFrame, center_window, clip, font, make_avatar,
+    ACCENT_SOFT, ACCENT_TEXT, BG, BORDER, Button, DIM, FG, GREEN, MONO, MUTED,
+    PANEL, PANEL_2, ScrollFrame, center_window, clip, font, format_code, make_avatar,
 )
 
 
@@ -16,8 +16,8 @@ class InviteDialog(tk.Toplevel):
         self.app = app
         self.title("Sidelane — пригласить в лобби")
         self.configure(background=BG)
-        self.geometry("520x560")
-        self.minsize(460, 400)
+        self.geometry("520x520")
+        self.minsize(460, 380)
         self.transient(app.root)
         try:
             self.grab_set()
@@ -40,7 +40,7 @@ class InviteDialog(tk.Toplevel):
         tk.Label(title_box, text="Пригласить друзей", bg=BG, fg=FG,
                  font=font(16, "bold")).pack(anchor="w")
         lobby = self.app.lobby or {}
-        code = str(lobby.get("code") or "")
+        code = format_code(str(lobby.get("code") or ""))
         self.code_label = tk.Label(title_box, text=f"Лобби {code}" if code else "",
                                    bg=BG, fg=ACCENT_TEXT, font=font(9))
         self.code_label.pack(anchor="w", pady=(2, 0))
@@ -131,30 +131,20 @@ class InviteDialog(tk.Toplevel):
             if already:
                 sub, sub_fg = "Уже в лобби", GREEN
             elif running:
-                sub, sub_fg = "Sidelane запущен", ACCENT_TEXT
+                sub, sub_fg = "Sidelane запущен — можно пригласить", ACCENT_TEXT
             else:
                 sub, sub_fg = "Sidelane не запущен", DIM
             tk.Label(texts, text=sub, bg=PANEL, fg=sub_fg,
                      font=font(8)).pack(anchor="w", pady=(2, 0))
 
-            if already:
-                Button(row, "В лобби", None, kind="success", size=8,
-                       padx=11, pady=4).pack(side="right")
-                continue
-            if not running:
-                btn = Button(row, "Недоступен", None, kind="quiet", size=8,
-                             padx=11, pady=4)
-                btn.set_enabled(False)
-                btn.pack(side="right")
+            if already or not running:
                 continue
             if state == "sending":
-                btn = Button(row, "Отправка…", None, kind="soft", size=8,
-                             padx=11, pady=4)
-                btn.set_enabled(False)
-                btn.pack(side="right")
+                tk.Label(row, text="Отправка…", bg=ACCENT_SOFT, fg=ACCENT_TEXT,
+                         font=font(8), padx=8, pady=3).pack(side="right")
             elif state == "sent":
-                Button(row, "Отправлено", None, kind="success", size=8,
-                       padx=11, pady=4).pack(side="right")
+                tk.Label(row, text="Отправлено", bg="#173326", fg="#8ff0b4",
+                         font=font(8, "bold"), padx=8, pady=3).pack(side="right")
             elif state == "error":
                 Button(row, "Повторить",
                        lambda s=sid: self.app._invite_friend(s),
@@ -164,7 +154,7 @@ class InviteDialog(tk.Toplevel):
                        lambda s=sid: self.app._invite_friend(s),
                        kind="primary", size=8, padx=11, pady=4).pack(side="right")
 
-        self.foot.configure(text=f"В сети: {len(online)}")
+        self.foot.configure(text=f"Друзей в сети: {len(online)}")
 
 
 class InvitePrompt(tk.Toplevel):
@@ -184,32 +174,32 @@ class InvitePrompt(tk.Toplevel):
         card = tk.Frame(self, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         card.pack(fill="both", expand=True, padx=1, pady=1)
         inner = tk.Frame(card, bg=PANEL)
-        inner.pack(padx=24, pady=18)
+        inner.pack(padx=28, pady=22)
 
         host_name = str(info.get("host_name") or "Друг")
         code = str(info.get("code") or "")
         locked = bool(info.get("locked"))
 
         tk.Label(inner, text="Приглашение в лобби", bg=PANEL, fg=FG,
-                 font=font(13, "bold")).pack(anchor="w")
+                 font=font(15, "bold")).pack(anchor="w")
         tk.Label(inner, text=f"{host_name} приглашает вас", bg=PANEL, fg=MUTED,
-                 font=font(9)).pack(anchor="w", pady=(4, 0))
+                 font=font(10)).pack(anchor="w", pady=(5, 0))
         row = tk.Frame(inner, bg=PANEL)
-        row.pack(anchor="w", pady=(8, 0))
-        tk.Label(row, text="Код:", bg=PANEL, fg=DIM, font=font(8)).pack(
-            side="left", padx=(0, 6))
-        tk.Label(row, text=code, bg=PANEL, fg=ACCENT_TEXT,
-                 font=("Consolas", 12, "bold")).pack(side="left")
+        row.pack(anchor="w", pady=(12, 0))
+        tk.Label(row, text="Код:", bg=PANEL, fg=DIM, font=font(9)).pack(
+            side="left", padx=(0, 7))
+        tk.Label(row, text=format_code(code), bg=PANEL, fg=ACCENT_TEXT,
+                 font=(MONO, 13, "bold")).pack(side="left")
         if locked:
             tk.Label(row, text="под паролем", bg=ACCENT_SOFT, fg=ACCENT_TEXT,
-                     font=font(7, "bold"), padx=6, pady=1).pack(side="left", padx=(8, 0))
+                     font=font(8, "bold"), padx=7, pady=2).pack(side="left", padx=(9, 0))
 
         buttons = tk.Frame(inner, bg=PANEL)
         buttons.pack(fill="x", pady=(16, 0))
-        Button(buttons, "Отклонить", self._decline, kind="quiet", size=9,
-               padx=12, pady=5).pack(side="right")
         Button(buttons, "Войти", self._join, kind="primary", size=9, weight="bold",
-               padx=16, pady=5).pack(side="right", padx=(0, 6))
+               padx=18, pady=6).pack(side="right")
+        Button(buttons, "Отклонить", self._decline, kind="quiet", size=9,
+               padx=14, pady=6).pack(side="right", padx=(0, 8))
 
         self.protocol("WM_DELETE_WINDOW", self._decline)
         self.bind("<Escape>", lambda _e: self._decline())

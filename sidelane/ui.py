@@ -7,7 +7,6 @@ import struct
 import tkinter as tk
 import tkinter.font as tkfont
 import zlib
-from tkinter import ttk
 
 # ------------------------------------------------------------------ палитра
 BG = "#0a0f17"
@@ -17,8 +16,8 @@ CARD = "#141f2f"
 CARD_HOVER = "#18263a"
 BORDER = "#1d2a3d"
 FG = "#e9eef7"
-MUTED = "#7d8da6"
-DIM = "#536176"
+MUTED = "#8a9bb4"
+DIM = "#6b7d97"
 ACCENT = "#4c82f7"
 ACCENT_HOVER = "#6395ff"
 ACCENT_SOFT = "#1b2c49"
@@ -49,6 +48,21 @@ def clip(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(1, limit - 1)] + "…"
+
+
+def plural(n: int, one: str, few: str, many: str) -> str:
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def format_code(code: str) -> str:
+    """Показать код лобби группами по 4 символа: K7Q2-M9."""
+    text = str(code or "")
+    return "-".join(text[i:i + 4] for i in range(0, len(text), 4))
 
 
 def round_rect(canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float,
@@ -216,8 +230,103 @@ class Button(tk.Canvas):
         self._redraw()
 
 
+class SlimScrollbar(tk.Canvas):
+    """Тонкий скроллбар в цвет темы; рисует только ползунок."""
+
+    def __init__(self, parent, command, bg: str = PANEL, width: int = 9):
+        # height=1: высота скроллбара не должна влиять на запрошенный размер родителя
+        super().__init__(parent, width=width, height=1, bg=bg, highlightthickness=0, bd=0)
+        self._command = command
+        self._first = 0.0
+        self._last = 1.0
+        self._hover = False
+        self._pressed = False
+        self._drag_off = 0.0
+        self._ty1 = 0.0
+        self._ty2 = 0.0
+        self._bg = bg
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Button-1>", self._press)
+        self.bind("<B1-Motion>", self._drag)
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+
+    def set(self, first, last) -> None:  # noqa: A003 - имя из ttk-интерфейса
+        try:
+            self._first = max(0.0, min(1.0, float(first)))
+            self._last = max(0.0, min(1.0, float(last)))
+        except (TypeError, ValueError):
+            self._first, self._last = 0.0, 1.0
+        self._draw()
+
+    def _geometry(self):
+        h = self.winfo_height()
+        pad = 2
+        track = max(1, h - pad * 2)
+        span = max(0.0, min(1.0, self._last - self._first))
+        thumb = max(26, int(track * span))
+        usable = max(1, track - thumb)
+        top = pad + int(usable * (self._first / (1.0 - span))) if span < 0.999 else pad
+        return h, pad, track, span, thumb, usable, top
+
+    def _draw(self) -> None:
+        try:
+            self.delete("all")
+            if self._last - self._first >= 0.999:
+                return
+            w = self.winfo_width()
+            h, _pad, _track, _span, thumb, _usable, top = self._geometry()
+            if h <= 2 or w <= 2:
+                return
+            self._ty1, self._ty2 = top, top + thumb
+            color = "#40567a" if (self._hover or self._pressed) else "#2c3e58"
+            round_rect(self, 2, top, w - 2, top + thumb, max(2.0, (w - 4) / 2),
+                       fill=color, outline="")
+        except tk.TclError:
+            pass
+
+    def _scroll_to(self, y, offset) -> None:
+        _h, _pad, _track, span, _thumb, usable, _top = self._geometry()
+        if span >= 0.999:
+            return
+        frac = max(0.0, min(1.0, (y - offset - 2) / usable))
+        self._command("moveto", frac)
+
+    def _press(self, event) -> None:
+        if self._last - self._first >= 0.999:
+            return
+        self._pressed = True
+        _h, _pad, _track, _span, thumb, _usable, _top = self._geometry()
+        if self._ty1 <= event.y <= self._ty2:
+            self._drag_off = event.y - self._ty1
+        else:
+            self._drag_off = thumb / 2.0
+            self._scroll_to(event.y, self._drag_off)
+        self._draw()
+
+    def _drag(self, event) -> None:
+        if self._pressed:
+            self._scroll_to(event.y, self._drag_off)
+
+    def _release(self, _event) -> None:
+        self._pressed = False
+        self._draw()
+
+    def _enter(self, _event) -> None:
+        self._hover = True
+        self._draw()
+
+    def _leave(self, _event) -> None:
+        self._hover = False
+        self._draw()
+
+
 class ScrollFrame(tk.Frame):
-    """Вертикально прокручиваемая область; содержимое класть в .inner."""
+    """Вертикально прокручиваемая область; содержимое класть в .inner.
+
+    Скроллбар появляется только когда содержимое не помещается.
+    """
 
     def __init__(self, parent, bg: str = PANEL, height: int = 0):
         super().__init__(parent, bg=bg)
@@ -226,16 +335,40 @@ class ScrollFrame(tk.Frame):
             self.canvas.configure(height=height)
         self.inner = tk.Frame(self.canvas, bg=bg)
         self._win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        self.vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview,
-                                  style="Dark.Vertical.TScrollbar")
-        self.canvas.configure(yscrollcommand=self.vbar.set)
+        self.vbar = SlimScrollbar(self, command=self.canvas.yview, bg=bg)
+        self.canvas.configure(yscrollcommand=self._on_scroll)
+        self._vbar_visible = False
         self.canvas.pack(side="left", fill="both", expand=True)
-        self.vbar.pack(side="right", fill="y")
 
         self.inner.bind("<Configure>", self._on_inner)
         self.canvas.bind("<Configure>", self._on_canvas)
         self.canvas.bind("<Enter>", self._wheel_on)
         self.canvas.bind("<Leave>", self._wheel_off)
+        self.inner.bind("<Enter>", self._wheel_on)
+        self.inner.bind("<Leave>", self._wheel_off)
+
+    def set_height(self, height: int) -> None:
+        try:
+            self.canvas.configure(height=max(20, int(height)))
+        except tk.TclError:
+            pass
+
+    def _on_scroll(self, first, last) -> None:
+        self.vbar.set(first, last)
+        try:
+            needed = float(last) - float(first) < 0.999
+        except (TypeError, ValueError):
+            needed = False
+        if needed == self._vbar_visible:
+            return
+        self._vbar_visible = needed
+        try:
+            if needed:
+                self.vbar.pack(side="right", fill="y", before=self.canvas)
+            else:
+                self.vbar.pack_forget()
+        except tk.TclError:
+            pass
 
     def _on_inner(self, _event) -> None:
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
@@ -247,6 +380,18 @@ class ScrollFrame(tk.Frame):
         self.canvas.bind_all("<MouseWheel>", self._wheel)
 
     def _wheel_off(self, _event) -> None:
+        # колесо могло перейти на соседний виджет — снимаем только если курсор
+        # действительно ушёл из этой области
+        try:
+            x, y = self.winfo_pointerxy()
+            widget = self.winfo_containing(x, y)
+            target = widget
+            while target is not None:
+                if target is self:
+                    return
+                target = target.master if isinstance(target, tk.Misc) else None
+        except (tk.TclError, AttributeError):
+            pass
         self.canvas.unbind_all("<MouseWheel>")
 
     def _wheel(self, event) -> None:
@@ -258,21 +403,8 @@ class ScrollFrame(tk.Frame):
 
 
 def setup_style() -> None:
-    style = ttk.Style()
-    try:
-        style.theme_use("clam")
-    except tk.TclError:
-        pass
-    style.configure("Dark.Vertical.TScrollbar", background=PANEL_2,
-                    troughcolor=PANEL, bordercolor=PANEL, arrowcolor=MUTED,
-                    relief="flat")
-    style.map("Dark.Vertical.TScrollbar",
-              background=[("active", "#26354b"), ("pressed", "#2c3d57")])
-    style.layout("Dark.Vertical.TScrollbar", [
-        ("Vertical.Scrollbar.trough", {"children": [
-            ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"}),
-        ], "sticky": "ns"}),
-    ])
+    """Оставлено для совместимости: все элементы рисуются вручную."""
+    pass
 
 
 def draw_logo(parent, size: int = 40, bg: str = BG) -> tk.Canvas:
@@ -403,13 +535,13 @@ def ask_password(parent: tk.Misc, title: str, subtitle: str = "", ok_text: str =
     card = tk.Frame(win, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
     card.pack(fill="both", expand=True, padx=1, pady=1)
     inner = tk.Frame(card, bg=PANEL)
-    inner.pack(padx=24, pady=18)
+    inner.pack(padx=30, pady=24)
 
     tk.Label(inner, text=title, bg=PANEL, fg=FG,
-             font=font(13, "bold")).pack(anchor="w")
+             font=font(15, "bold")).pack(anchor="w")
     if subtitle:
-        tk.Label(inner, text=subtitle, bg=PANEL, fg=MUTED, font=font(8),
-                 wraplength=400, justify="left").pack(anchor="w", pady=(4, 10))
+        tk.Label(inner, text=subtitle, bg=PANEL, fg=MUTED, font=font(9),
+                 wraplength=430, justify="left").pack(anchor="w", pady=(6, 14))
 
     var = tk.StringVar(value=initial or "")
     entry_row = tk.Frame(inner, bg=PANEL)
@@ -417,17 +549,17 @@ def ask_password(parent: tk.Misc, title: str, subtitle: str = "", ok_text: str =
     entry = tk.Entry(entry_row, textvariable=var, show="•", bg="#0b1421", fg=FG,
                      insertbackground=FG, relief="flat", highlightthickness=1,
                      highlightbackground=BORDER, highlightcolor=ACCENT,
-                     font=font(10), width=28)
-    entry.pack(side="left", fill="x", expand=True, ipady=6)
-    eye = Button(entry_row, "Показать", None, kind="quiet", size=7, padx=8, pady=4)
-    eye.pack(side="left", padx=(6, 0))
+                     font=font(10), width=34)
+    entry.pack(side="left", fill="x", expand=True, ipady=8)
+    eye = Button(entry_row, "Показать", None, kind="quiet", size=8, padx=10, pady=5)
+    eye.pack(side="left", padx=(8, 0))
 
-    err_label = tk.Label(inner, text=error or "", bg=PANEL, fg=RED, font=font(8),
-                         wraplength=400, justify="left")
-    err_label.pack(anchor="w", pady=(6, 0))
+    err_label = tk.Label(inner, text=error or "", bg=PANEL, fg=RED, font=font(9),
+                         wraplength=430, justify="left")
+    err_label.pack(anchor="w", pady=(8, 0))
 
     buttons = tk.Frame(inner, bg=PANEL)
-    buttons.pack(fill="x", pady=(10, 0))
+    buttons.pack(fill="x", pady=(16, 0))
 
     def close() -> None:
         try:
@@ -455,10 +587,10 @@ def ask_password(parent: tk.Misc, title: str, subtitle: str = "", ok_text: str =
         eye.set_text("Скрыть" if hidden else "Показать")
 
     eye._command = toggle_eye
-    Button(buttons, "Отмена", cancel, kind="quiet", size=9, padx=12,
-           pady=5).pack(side="right")
     Button(buttons, ok_text, submit, kind="primary", size=9, weight="bold",
-           padx=14, pady=5).pack(side="right", padx=(0, 6))
+           padx=16, pady=6).pack(side="right")
+    Button(buttons, "Отмена", cancel, kind="quiet", size=9, padx=14,
+           pady=6).pack(side="right", padx=(0, 8))
 
     win.protocol("WM_DELETE_WINDOW", cancel)
     win.bind("<Escape>", cancel)

@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import queue
 import sys
-import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import messagebox
 
 from . import config as cfg
 from .friends_dialog import FriendsDialog
@@ -17,8 +16,8 @@ from .single_instance import SingleInstance, show_already_running_message
 from .tunnel import SidelaneEngine, human_bytes
 from .ui import (
     ACCENT, ACCENT_SOFT, ACCENT_TEXT, BG, BORDER, Button, CARD, DIM, FG, GREEN, MONO,
-    MUTED, PANEL, PANEL_2, RED, ScrollFrame, YELLOW, ask_password, clip, draw_logo,
-    font, info_dialog, make_avatar, make_avatar_photo, setup_style,
+    MUTED, PANEL, PANEL_2, RED, ScrollFrame, SlimScrollbar, YELLOW, ask_password, clip,
+    draw_logo, font, format_code, make_avatar, make_avatar_photo, plural, setup_style,
 )
 
 
@@ -54,19 +53,16 @@ class App:
         self._tray_notified = False
         self._restore_maximized = True
         self._join_attempt: dict | None = None
-        self._code_visible = False
         self.member_rows: dict[int, dict] = {}
         self._members_sig: tuple = ()
         self._chat_sig_value: tuple = ()
         self._sharing_sig_value: tuple | None = None
-        self._rate_prev: dict[int, tuple[int, int, float]] = {}
-        self._rates: dict[int, tuple[float, float]] = {}
         self._welcome_buttons: list[Button] = []
         self._welcome_error: tk.Label | None = None
-        self._welcome_join: tk.Label | None = None
-        self.welcome_status: tk.Label | None = None
-        self.welcome_dot: tk.Canvas | None = None
-        self._welcome_dot = 0
+        self._welcome_join_card: tk.Frame | None = None
+        self._welcome_join_name: tk.Label | None = None
+        self._welcome_join_route: tk.Label | None = None
+        self._welcome_join_addr: tk.Label | None = None
         self.welcome_code_var: tk.StringVar | None = None
         self.chat_text: tk.Text | None = None
         self.chat_entry: tk.Entry | None = None
@@ -74,7 +70,6 @@ class App:
         self.share_summary: tk.Label | None = None
         self.configure_btn: Button | None = None
         self.code_label: tk.Label | None = None
-        self.code_eye: Button | None = None
         self.code_copy: Button | None = None
         self.members_scroll = None
         self.members_count: tk.Label | None = None
@@ -126,12 +121,12 @@ class App:
         self.footer_dot.pack(side="left", padx=(0, 6))
         self._footer_dot = self.footer_dot.create_oval(1, 1, 8, 8, fill=YELLOW, outline="")
         self.footer_status = tk.Label(footer, text="Steam: подключение…", bg=BG, fg=MUTED,
-                                      font=font(8))
+                                      font=font(9))
         self.footer_status.pack(side="left")
         self.footer_traffic = tk.Label(footer, text="", bg=BG, fg=MUTED, font=(MONO, 8))
         self.footer_traffic.pack(side="right")
         self.log_toggle_btn = Button(footer, "Журнал", self._toggle_log, kind="quiet",
-                                     size=7, padx=8, pady=2)
+                                     size=8, padx=10, pady=3)
         self.log_toggle_btn.pack(side="right", padx=(0, 10))
 
     def _build_log(self) -> None:
@@ -141,8 +136,7 @@ class App:
                                 background="#070b11", foreground="#aebbd0", bd=0,
                                 insertbackground=FG, font=(MONO, 9), padx=10, pady=6,
                                 selectbackground="#22314a", highlightthickness=0)
-        scroll = ttk.Scrollbar(self.log_wrap, command=self.log_text.yview,
-                               style="Dark.Vertical.TScrollbar")
+        scroll = SlimScrollbar(self.log_wrap, command=self.log_text.yview, bg="#070b11")
         self.log_text.configure(yscrollcommand=scroll.set)
         self.log_text.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
@@ -180,8 +174,6 @@ class App:
         self._members_sig = ()
         self._chat_sig_value = ()
         self._sharing_sig_value = None
-        self._rate_prev = {}
-        self._rates = {}
         self.chat_text = None
         self.chat_entry = None
         self.share_scroll = None
@@ -189,7 +181,6 @@ class App:
         self.configure_btn = None
         self.invite_btn = None
         self.code_label = None
-        self.code_eye = None
         self.code_copy = None
         self.members_scroll = None
         self.members_count = None
@@ -199,9 +190,10 @@ class App:
         self.header_sub = None
         self._welcome_buttons = []
         self._welcome_error = None
-        self._welcome_join = None
-        self.welcome_status = None
-        self.welcome_dot = None
+        self._welcome_join_card = None
+        self._welcome_join_name = None
+        self._welcome_join_route = None
+        self._welcome_join_addr = None
         self.welcome_code_var = None
 
     # ------------------------------------------------------------------ экран входа
@@ -209,68 +201,86 @@ class App:
         self._clear_view()
         self._reset_view_refs()
         self.lobby = None
-        self._code_visible = False
         self._invite_status = {}
 
         wrap = tk.Frame(self.view, bg=BG)
         wrap.pack(fill="both", expand=True)
         card = tk.Frame(wrap, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
-        card.pack(anchor="center", expand=True, padx=24, pady=24)
+        card.pack(anchor="center", expand=True, padx=24, pady=20)
         inner = tk.Frame(card, bg=PANEL)
-        inner.pack(padx=34, pady=24)
+        inner.pack(padx=52, pady=42)
 
         top = tk.Frame(inner, bg=PANEL)
         top.pack(fill="x")
-        draw_logo(top, 56, PANEL).pack(side="left", padx=(0, 14))
+        draw_logo(top, 76, PANEL).pack(side="left", padx=(0, 18))
         titles = tk.Frame(top, bg=PANEL)
         titles.pack(side="left")
         tk.Label(titles, text="Sidelane", bg=PANEL, fg=FG,
-                 font=font(24, "bold")).pack(anchor="w")
+                 font=font(30, "bold")).pack(anchor="w")
         tk.Label(titles, text="Локальные порты через Steam",
-                 bg=PANEL, fg=MUTED, font=font(9)).pack(anchor="w", pady=(2, 0))
+                 bg=PANEL, fg=MUTED, font=font(11)).pack(anchor="w", pady=(4, 0))
 
-        tk.Frame(inner, bg=BORDER, height=1).pack(fill="x", pady=(14, 14))
+        tk.Label(inner, text="Создайте лобби для друзей или войдите по коду — "
+                             "Sidelane сам выберет быстрый маршрут до хоста.",
+                 bg=PANEL, fg=MUTED, font=font(10), justify="left",
+                 wraplength=560).pack(anchor="w", pady=(20, 0))
+
+        tk.Frame(inner, bg=BORDER, height=1).pack(fill="x", pady=(22, 20))
 
         create_btn = Button(inner, "Создать лобби", self._on_create_lobby, kind="primary",
-                            size=11, weight="bold", padx=16, pady=10)
+                            size=12, weight="bold", padx=16, pady=13)
         create_btn.pack(fill="x")
 
-        tk.Label(inner, text="Войти по коду", bg=PANEL, fg=MUTED,
-                 font=font(8, "bold")).pack(anchor="w", pady=(14, 4))
+        tk.Label(inner, text="Или войти по коду", bg=PANEL, fg=MUTED,
+                 font=font(9, "bold")).pack(anchor="w", pady=(18, 6))
         code_row = tk.Frame(inner, bg=PANEL)
         code_row.pack(fill="x")
         self.welcome_code_var = tk.StringVar()
         entry = tk.Entry(code_row, textvariable=self.welcome_code_var, bg="#0b1421", fg=FG,
                          insertbackground=FG, relief="flat", highlightthickness=1,
                          highlightbackground=BORDER, highlightcolor=ACCENT,
-                         font=(MONO, 11), width=24)
-        entry.pack(side="left", fill="x", expand=True, ipady=7)
+                         font=(MONO, 12), width=24)
+        entry.pack(side="left", fill="x", expand=True, ipady=8)
         entry.bind("<Return>", lambda _e: self._on_join_code())
-        join_btn = Button(code_row, "Войти", self._on_join_code, kind="soft", size=9,
-                          weight="bold", padx=18, pady=6)
-        join_btn.pack(side="left", padx=(8, 0))
+        join_btn = Button(code_row, "Войти", self._on_join_code, kind="soft", size=10,
+                          weight="bold", padx=22, pady=8)
+        join_btn.pack(side="left", padx=(10, 0))
 
         friend_btn = Button(inner, "Друзья в сети", self._open_friends,
-                            kind="ghost", size=10, padx=14, pady=8)
-        friend_btn.pack(fill="x", pady=(12, 0))
+                            kind="ghost", size=11, padx=14, pady=11)
+        friend_btn.pack(fill="x", pady=(14, 0))
 
-        self._welcome_error = tk.Label(inner, text="", bg=PANEL, fg=RED, font=font(8),
-                                       wraplength=420, justify="left")
+        self._welcome_error = tk.Label(inner, text="", bg=PANEL, fg=RED, font=font(9),
+                                       wraplength=560, justify="left")
         self._welcome_error.pack(anchor="w", pady=(8, 0))
-        self._welcome_join = tk.Label(inner, text="", bg=PANEL, fg=ACCENT_TEXT,
-                                      font=(MONO, 8), wraplength=420, justify="left")
-        self._welcome_join.pack(anchor="w")
 
-        tk.Frame(inner, bg=BORDER, height=1).pack(fill="x", pady=(14, 10))
-        status_row = tk.Frame(inner, bg=PANEL)
-        status_row.pack(fill="x")
-        self.welcome_dot = tk.Canvas(status_row, width=9, height=9, bg=PANEL,
-                                     highlightthickness=0)
-        self.welcome_dot.pack(side="left", padx=(0, 6))
-        self._welcome_dot = self.welcome_dot.create_oval(1, 1, 8, 8, fill=YELLOW, outline="")
-        self.welcome_status = tk.Label(status_row, text="Steam: подключение…", bg=PANEL,
-                                       fg=MUTED, font=font(8))
-        self.welcome_status.pack(side="left")
+        # Активное подключение к порту друга (в том числе запущенное из «Друзей»)
+        join_card = tk.Frame(inner, bg=PANEL_2, highlightbackground=BORDER,
+                             highlightthickness=1)
+        join_inner = tk.Frame(join_card, bg=PANEL_2)
+        join_inner.pack(fill="x", padx=14, pady=12)
+        join_head = tk.Frame(join_inner, bg=PANEL_2)
+        join_head.pack(fill="x")
+        self._welcome_join_name = tk.Label(join_head, text="", bg=PANEL_2, fg=FG,
+                                           font=font(11, "bold"))
+        self._welcome_join_name.pack(side="left")
+        self._welcome_join_route = tk.Label(join_head, text="", bg=ACCENT_SOFT,
+                                            fg=ACCENT_TEXT, font=font(8, "bold"),
+                                            padx=7, pady=2)
+        self._welcome_join_route.pack(side="left", padx=(8, 0))
+        join_sub = tk.Frame(join_inner, bg=PANEL_2)
+        join_sub.pack(fill="x", pady=(8, 0))
+        self._welcome_join_addr = tk.Label(join_sub, text="", bg=PANEL_2, fg=ACCENT_TEXT,
+                                           font=(MONO, 10, "bold"))
+        self._welcome_join_addr.pack(side="left")
+        stop_btn = Button(join_sub, "Отключиться", self.engine.stop_join, kind="soft",
+                          size=8, padx=10, pady=4)
+        stop_btn.pack(side="right", padx=(4, 0))
+        copy_btn = Button(join_sub, "Копировать", None, kind="quiet", size=8,
+                          padx=9, pady=4)
+        copy_btn._command = lambda b=copy_btn: self._copy_active_join_addr(b)
+        copy_btn.pack(side="right")
+        self._welcome_join_card = join_card
 
         self._welcome_buttons = [create_btn, join_btn, friend_btn]
         self._set_welcome_enabled(self.ready)
@@ -306,7 +316,7 @@ class App:
         password = ask_password(
             self.root,
             "Создать лобби",
-            "Пароль (необязательно)",
+            "Можно оставить пустым — тогда лобби будет без пароля.",
             ok_text="Создать лобби",
             allow_empty=True,
         )
@@ -386,7 +396,6 @@ class App:
     def _show_lobby(self) -> None:
         self._clear_view()
         self._reset_view_refs()
-        self._code_visible = False
         self._invite_status = {}
         self._build_lobby_header()
         self._build_sharing_bar()
@@ -411,39 +420,36 @@ class App:
         self.header_dot = tk.Canvas(line1, width=9, height=9, bg=BG, highlightthickness=0)
         self.header_dot.pack(side="left", padx=(0, 6))
         self._header_dot = self.header_dot.create_oval(1, 1, 8, 8, fill=GREEN, outline="")
-        self.header_role = tk.Label(line1, text="Хостинг", bg=BG, fg=FG,
-                                    font=font(12, "bold"))
+        self.header_role = tk.Label(line1, text="Лобби", bg=BG, fg=FG,
+                                    font=font(13, "bold"))
         self.header_role.pack(side="left")
-        self.header_sub = tk.Label(line1, text="", bg=BG, fg=MUTED, font=font(8))
+        self.header_sub = tk.Label(line1, text="", bg=BG, fg=MUTED, font=font(9))
         self.header_sub.pack(side="left", padx=(8, 0))
 
         line2 = tk.Frame(info, bg=BG)
-        line2.pack(anchor="w", pady=(2, 0))
+        line2.pack(anchor="w", pady=(3, 0))
         tk.Label(line2, text="Код лобби", bg=BG, fg=DIM, font=font(8)).pack(
             side="left", padx=(0, 6))
         self.code_label = tk.Label(line2, text="", bg=BG, fg=ACCENT_TEXT,
-                                   font=(MONO, 10, "bold"))
+                                   font=(MONO, 11, "bold"))
         self.code_label.pack(side="left")
-        self.code_eye = Button(line2, "Показать", self._toggle_code, kind="quiet",
-                               size=7, padx=7, pady=2)
-        self.code_eye.pack(side="left", padx=(8, 0))
         self.code_copy = Button(line2, "Копировать", self._copy_code, kind="quiet",
-                                size=7, padx=7, pady=2)
-        self.code_copy.pack(side="left", padx=(4, 0))
+                                size=7, padx=8, pady=3)
+        self.code_copy.pack(side="left", padx=(8, 0))
 
+        is_host = bool(self.lobby and self.lobby.get("is_host"))
         actions = tk.Frame(header, bg=BG)
         actions.pack(side="right")
-        Button(actions, "Поддержать", self._support, kind="quiet", size=8,
-               padx=10, pady=5).pack(side="left", padx=(0, 6))
-        Button(actions, "Стоп", self._leave_lobby_click, kind="stop", size=8,
-               weight="bold", padx=12, pady=5).pack(side="left", padx=(0, 6))
-        if self.lobby is not None and self.lobby.get("is_host"):
+        Button(actions, "Закрыть лобби" if is_host else "Выйти",
+               self._leave_lobby_click, kind="stop", size=8, weight="bold",
+               padx=12, pady=5).pack(side="left", padx=(0, 6))
+        Button(actions, "Друзья", self._open_friends, kind="ghost", size=8,
+               padx=12, pady=5).pack(side="left", padx=(0, 6))
+        if is_host:
             self.invite_btn = Button(actions, "Пригласить", self._open_invite,
                                      kind="primary", size=8, weight="bold",
-                                     padx=12, pady=5)
-            self.invite_btn.pack(side="left", padx=(0, 6))
-        Button(actions, "Друзья", self._open_friends, kind="ghost", size=8,
-               padx=12, pady=5).pack(side="left")
+                                     padx=13, pady=5)
+            self.invite_btn.pack(side="left")
         tk.Frame(self.view, bg=BORDER, height=1).pack(fill="x", padx=18, pady=(0, 10))
 
     def _build_members_panel(self, parent: tk.Frame) -> None:
@@ -452,7 +458,7 @@ class App:
         head = tk.Frame(panel, bg=PANEL)
         head.pack(fill="x", padx=14, pady=(12, 8))
         tk.Label(head, text="Участники", bg=PANEL, fg=FG,
-                 font=font(12, "bold")).pack(side="left")
+                 font=font(13, "bold")).pack(side="left")
         self.members_count = tk.Label(head, text="(1 / 8)", bg=PANEL, fg=MUTED,
                                       font=font(10))
         self.members_count.pack(side="left", padx=(6, 0))
@@ -465,7 +471,7 @@ class App:
         panel.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         head = tk.Frame(panel, bg=PANEL)
         head.pack(fill="x", padx=14, pady=(12, 8))
-        tk.Label(head, text="Чат", bg=PANEL, fg=FG, font=font(12, "bold")).pack(side="left")
+        tk.Label(head, text="Чат", bg=PANEL, fg=FG, font=font(13, "bold")).pack(side="left")
         tk.Frame(panel, bg=BORDER, height=1).pack(fill="x", padx=12)
 
         row = tk.Frame(panel, bg=PANEL)
@@ -473,29 +479,28 @@ class App:
         self.chat_entry = tk.Entry(row, bg="#0b1421", fg=FG, insertbackground=FG,
                                    relief="flat", highlightthickness=1,
                                    highlightbackground=BORDER, highlightcolor=ACCENT,
-                                   font=font(9))
-        self.chat_entry.pack(side="left", fill="x", expand=True, ipady=6)
+                                   font=font(10))
+        self.chat_entry.pack(side="left", fill="x", expand=True, ipady=7)
         self.chat_entry.bind("<Return>", lambda _e: self._send_chat())
         Button(row, "Отправить", self._send_chat, kind="primary", size=9, weight="bold",
-               padx=14, pady=6).pack(side="left", padx=(8, 0))
+               padx=15, pady=7).pack(side="left", padx=(8, 0))
 
         body = tk.Frame(panel, bg=PANEL)
         body.pack(fill="both", expand=True, padx=10, pady=(8, 0))
         self.chat_text = tk.Text(body, wrap="word", state="disabled", background="#0b111c",
-                                 foreground=FG, bd=0, highlightthickness=0, padx=12, pady=10,
+                                 foreground=FG, bd=0, highlightthickness=0, padx=14, pady=12,
                                  insertbackground=FG, selectbackground="#22314a",
-                                 font=font(9), cursor="arrow", height=6)
-        scroll = ttk.Scrollbar(body, command=self.chat_text.yview,
-                               style="Dark.Vertical.TScrollbar")
+                                 font=font(10), cursor="arrow", height=6)
+        scroll = SlimScrollbar(body, command=self.chat_text.yview, bg="#0b111c")
         self.chat_text.configure(yscrollcommand=scroll.set)
         self.chat_text.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-        self.chat_text.tag_configure("sys", foreground=DIM, font=font(8, "italic"))
-        self.chat_text.tag_configure("time", foreground=DIM, font=font(7))
-        self.chat_text.tag_configure("body", foreground=FG, font=font(9))
-        self.chat_text.tag_configure("name_self", foreground=GREEN, font=font(9, "bold"))
+        self.chat_text.tag_configure("sys", foreground=DIM, font=font(9, "italic"))
+        self.chat_text.tag_configure("time", foreground=DIM, font=font(8))
+        self.chat_text.tag_configure("body", foreground=FG, font=font(10))
+        self.chat_text.tag_configure("name_self", foreground=GREEN, font=font(10, "bold"))
         self.chat_text.tag_configure("name_other", foreground=ACCENT_TEXT,
-                                     font=font(9, "bold"))
+                                     font=font(10, "bold"))
         self.chat_text.configure(state="disabled")
 
     def _build_sharing_bar(self) -> None:
@@ -505,35 +510,27 @@ class App:
         top.pack(fill="x", padx=14, pady=(10, 6))
         tk.Label(top, text="РАЗДАЧА", bg=PANEL, fg=DIM,
                  font=font(8, "bold")).pack(side="left")
-        self.share_summary = tk.Label(top, text="", bg=PANEL, fg=MUTED, font=font(8))
+        self.share_summary = tk.Label(top, text="", bg=PANEL, fg=MUTED, font=font(9))
         self.share_summary.pack(side="left", padx=(10, 0))
-        actions = tk.Frame(top, bg=PANEL)
-        actions.pack(side="right")
-        self.configure_btn = Button(actions, "Настроить", self._open_picker,
-                                    kind="primary", size=8, weight="bold", padx=12, pady=5)
-        self.configure_btn.pack(side="left")
-        self.share_scroll = ScrollFrame(bar, bg=PANEL, height=84)
+        if self.lobby is not None and self.lobby.get("is_host"):
+            actions = tk.Frame(top, bg=PANEL)
+            actions.pack(side="right")
+            self.configure_btn = Button(actions, "Добавить порты", self._open_picker,
+                                        kind="primary", size=8, weight="bold",
+                                        padx=12, pady=5)
+            self.configure_btn.pack(side="left")
+        self.share_scroll = ScrollFrame(bar, bg=PANEL, height=82)
         self.share_scroll.pack(fill="x", padx=(10, 6), pady=(0, 8))
 
     # ------------------------------------------------------------------ действия лобби
     def _format_code(self, code: str) -> str:
-        code = str(code or "")
-        return "-".join(code[i:i + 4] for i in range(0, len(code), 4))
-
-    def _toggle_code(self) -> None:
-        self._code_visible = not self._code_visible
-        if self.code_eye is not None:
-            self.code_eye.set_text("Скрыть" if self._code_visible else "Показать")
-        self._update_code_label()
+        return format_code(code)
 
     def _update_code_label(self) -> None:
         if self.code_label is None or self.lobby is None:
             return
         code = str(self.lobby.get("code") or "")
-        if self._code_visible:
-            self.code_label.configure(text=self._format_code(code), fg=ACCENT_TEXT)
-        else:
-            self.code_label.configure(text=self._format_code("•" * len(code)), fg=MUTED)
+        self.code_label.configure(text=self._format_code(code), fg=ACCENT_TEXT)
 
     def _copy_code(self) -> None:
         if self.lobby is None:
@@ -572,9 +569,16 @@ class App:
             pass
 
     def _copy_button(self, parent, text: str, label: str) -> Button:
-        button = Button(parent, "Копировать", None, kind="quiet", size=7, padx=8, pady=3)
+        button = Button(parent, "Копировать", None, kind="quiet", size=8, padx=9, pady=3)
         button._command = lambda b=button, t=text, l=label: self._copy_text(t, l, b)
         return button
+
+    def _copy_active_join_addr(self, button: Button | None = None) -> None:
+        join = self.active_join
+        if not join:
+            return
+        addr = f"127.0.0.1:{join.get('local_port')}"
+        self._copy_text(addr, f"Адрес {addr}", button)
 
     def _leave_lobby_click(self) -> None:
         if self.lobby is None:
@@ -582,13 +586,6 @@ class App:
         question = "Закрыть лобби?" if self.lobby.get("is_host") else "Выйти из лобби?"
         if messagebox.askyesno("Sidelane", question, parent=self.root):
             self.engine.leave_lobby()
-
-    def _support(self) -> None:
-        info_dialog(
-            self.root,
-            "Поддержать Sidelane",
-            "Sidelane бесплатный. Лучшая поддержка — играть с друзьями :)",
-        )
 
     # ------------------------------------------------------------------ приглашения
     def _open_invite(self) -> None:
@@ -711,9 +708,16 @@ class App:
                 self._close_invite_windows()
                 self._show_welcome()
             return
-        first = self.lobby is None
+        def identity(value: dict | None):
+            if not value:
+                return None
+            return (bool(value.get("is_host")), str(value.get("code") or ""),
+                    int(value.get("host_id") or 0))
+
+        previous = identity(self.lobby)
         self.lobby = lobby
-        if first:
+        if previous != identity(lobby):
+            self._close_invite_windows()
             self._show_lobby()
         else:
             self._update_lobby()
@@ -768,7 +772,7 @@ class App:
         locked = bool(lobby.get("locked"))
         if self.header_role is not None:
             try:
-                self.header_role.configure(text="Хостинг" if is_host else "В лобби")
+                self.header_role.configure(text="Ваше лобби" if is_host else "В лобби")
                 sub = f"· {host_name}" if is_host else f"· хост {host_name}"
                 if locked:
                     sub += " · под паролем"
@@ -778,7 +782,7 @@ class App:
         if self.header_dot is not None:
             try:
                 self.header_dot.itemconfigure(
-                    self._header_dot, fill=GREEN if self.relay == 100 else YELLOW)
+                    self._header_dot, fill=GREEN if self.ready else YELLOW)
             except tk.TclError:
                 pass
         self._update_code_label()
@@ -808,12 +812,12 @@ class App:
             row.pack(fill="x", padx=6, pady=(0, 6))
             make_avatar(row, sid, str(m.get("name") or "?"), size=36, bg=bg,
                         photo=self._avatar_photo(sid, 36)).pack(
-                side="left", padx=(10, 10), pady=10)
+                side="left", padx=(10, 10), pady=9)
             texts = tk.Frame(row, bg=bg)
             texts.pack(side="left", fill="x", expand=True, pady=8)
             top = tk.Frame(texts, bg=bg)
             top.pack(anchor="w")
-            tk.Label(top, text=clip(str(m.get("name") or "?"), 26), bg=bg, fg=FG,
+            tk.Label(top, text=clip(str(m.get("name") or "?"), 22), bg=bg, fg=FG,
                      font=font(10, "bold")).pack(side="left")
             if m.get("host"):
                 tk.Label(top, text="ХОСТ", bg=ACCENT_SOFT, fg=ACCENT_TEXT,
@@ -821,19 +825,17 @@ class App:
             if is_self:
                 tk.Label(top, text="ВЫ", bg=PANEL, fg=MUTED, font=font(7, "bold"),
                          padx=6, pady=1).pack(side="left", padx=(4, 0))
-            stats = tk.Label(texts, text="", bg=bg, fg=MUTED, font=(MONO, 8))
+            stats = tk.Label(texts, text="", bg=bg, fg=MUTED, font=font(8))
             stats.pack(anchor="w", pady=(3, 0))
-            relay = tk.Label(texts, text="", bg=bg, fg=DIM, font=font(7))
-            relay.pack(anchor="w", pady=(1, 0))
             actions = tk.Frame(row, bg=bg)
             actions.pack(side="right", padx=(4, 8))
             if is_host and not is_self:
                 Button(actions, "Бан",
                        lambda s=sid, n=str(m.get("name") or "?"): self._kick(s, True, n),
-                       kind="danger", size=7, padx=7, pady=2).pack(side="right", padx=(4, 0))
+                       kind="danger", size=8, padx=8, pady=3).pack(side="right", padx=(4, 0))
                 Button(actions, "Кикнуть", lambda s=sid: self._kick(s, False, ""),
-                       kind="quiet", size=7, padx=7, pady=2).pack(side="right")
-            self.member_rows[sid] = {"row": row, "bg": bg, "stats": stats, "relay": relay}
+                       kind="quiet", size=8, padx=8, pady=3).pack(side="right")
+            self.member_rows[sid] = {"row": row, "bg": bg, "stats": stats}
         self._update_member_stats()
 
     def _kick(self, sid: int, ban: bool, name: str) -> None:
@@ -842,31 +844,9 @@ class App:
             return
         self.engine.lobby_kick(sid, ban)
 
-    def _rate_for(self, key: int, up: int, down: int, now: float) -> tuple[float, float]:
-        prev = self._rate_prev.get(key)
-        if prev is None:
-            self._rate_prev[key] = (up, down, now)
-            return self._rates.get(key, (0.0, 0.0))
-        dt = now - prev[2]
-        if dt >= 0.25:
-            if up >= prev[0] and down >= prev[1]:
-                self._rates[key] = ((up - prev[0]) / dt, (down - prev[1]) / dt)
-            else:
-                self._rates[key] = (0.0, 0.0)
-            self._rate_prev[key] = (up, down, now)
-        return self._rates.get(key, (0.0, 0.0))
-
-    def _fmt_rate(self, value: float) -> str:
-        if value < 1024:
-            return f"{value:.0f} Б/с"
-        if value < 1024 * 1024:
-            return f"{value / 1024:.1f} КБ/с"
-        return f"{value / 1024 / 1024:.1f} МБ/с"
-
     def _update_member_stats(self) -> None:
         if self.lobby is None or not self.member_rows:
             return
-        now = time.monotonic()
         lobby = self.lobby
         is_host = bool(lobby.get("is_host"))
         host_id = int(lobby.get("host_id") or 0)
@@ -875,26 +855,18 @@ class App:
             row = self.member_rows.get(sid)
             if not row:
                 continue
-            up = int(m.get("up") or 0)
-            down = int(m.get("down") or 0)
-            up_rate, down_rate = self._rate_for(sid, up, down, now)
             ping = int(m.get("ping") or 0)
-            if not is_host and sid == host_id:
+            if not is_host and sid == host_id and int(lobby.get("host_ping") or 0) > 0:
                 ping = int(lobby.get("host_ping") or 0)
-            ping_text = f"{ping} мс" if ping > 0 else "— мс"
             conns = int(m.get("conns") or 0)
+            parts = []
+            if ping > 0:
+                parts.append(f"{ping} мс")
+            if conns > 0:
+                parts.append(f"{conns} {plural(conns, 'подключение', 'подключения', 'подключений')}")
             try:
-                row["stats"].configure(
-                    text=f"↑ {self._fmt_rate(up_rate)}  ↓ {self._fmt_rate(down_rate)}"
-                         f"  ·  {ping_text}  ·  {conns} подкл.")
-                relay_text = ("Steam SDR" if self.relay == 100
-                              else (f"Steam relay {self.relay}/100"
-                                    if self.relay in (0, 1, 2, 3, -10)
-                                    else "Steam P2P напрямую"))
-                relay_text += (" · туннель активен" if conns == 1 else
-                               f" · туннелей: {conns}" if conns > 1 else
-                               " · нет активных туннелей")
-                row["relay"].configure(text=relay_text)
+                row["stats"].configure(text=" · ".join(parts) if parts
+                                       else "подключений нет")
             except tk.TclError:
                 pass
 
@@ -941,10 +913,11 @@ class App:
         lobby = self.lobby or {}
         shares = lobby.get("shares", [])
         join = self.active_join
+        route = (join.get("route") or {}) if join else {}
         join_sig = (
             (join.get("friend"), join.get("proto"), join.get("port"),
              join.get("local_port"), join.get("name"),
-             ((join.get("route") or {}).get("label")))
+             route.get("kind"), route.get("label"))
             if join else None
         )
         return (
@@ -963,17 +936,44 @@ class App:
             self._sharing_sig_value = sig
             self._rebuild_sharing()
 
-    def _share_chip(self, parent: tk.Frame, proto: str, port: int, name: str) -> tk.Frame:
+    def _share_row(self, parent: tk.Frame, proto: str, port: int, name: str) -> tk.Frame:
         row = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        row.pack(fill="x", pady=(0, 5))
-        tk.Label(row, text=str(proto).upper(), bg=ACCENT_SOFT, fg=ACCENT_TEXT,
-                 font=font(7, "bold"), padx=6, pady=2).pack(side="left", padx=(10, 8), pady=8)
-        tk.Label(row, text=str(port), bg=CARD, fg=FG,
-                 font=(MONO, 11, "bold")).pack(side="left")
+        row.pack(fill="x", pady=(0, 6))
+        tk.Label(row, text=f"{str(proto).upper()} {port}", bg=ACCENT_SOFT, fg=ACCENT_TEXT,
+                 font=font(8, "bold"), padx=8, pady=2).pack(
+            side="left", padx=(10, 8), pady=8)
         if name:
-            tk.Label(row, text=clip(name, 28), bg=CARD, fg=MUTED,
-                     font=font(8)).pack(side="left", padx=(10, 0))
+            tk.Label(row, text=clip(name, 26), bg=CARD, fg=FG,
+                     font=font(9)).pack(side="left")
         return row
+
+    def _route_badge(self, parent: tk.Frame, route: dict | None) -> None:
+        route = route or {}
+        label = str(route.get("label") or "подбираю маршрут…")
+        kind = str(route.get("kind") or "")
+        if kind == "direct":
+            bg, fg = "#173326", "#8ff0b4"
+        elif kind == "steam":
+            bg, fg = ACCENT_SOFT, ACCENT_TEXT
+        else:
+            bg, fg = PANEL_2, YELLOW
+        tk.Label(parent, text=label, bg=bg, fg=fg, font=font(8, "bold"),
+                 padx=7, pady=2).pack(side="left", padx=(10, 0))
+
+    def _fit_share_height(self) -> None:
+        if self.share_scroll is None:
+            return
+        inner = self.share_scroll.inner
+        try:
+            inner.update_idletasks()
+            children = inner.winfo_children()
+            if not children:
+                self.share_scroll.set_height(44)
+                return
+            row_h = children[0].winfo_reqheight() + 6
+            self.share_scroll.set_height(min(len(children), 3) * row_h + 2)
+        except tk.TclError:
+            pass
 
     def _rebuild_sharing(self) -> None:
         if self.share_scroll is None or self.lobby is None:
@@ -983,15 +983,14 @@ class App:
         is_host = bool(lobby.get("is_host"))
         shares = lobby.get("shares", [])
         host_id = int(lobby.get("host_id") or 0)
-        if self.configure_btn is not None:
-            self.configure_btn.set_enabled(is_host)
+        n = len(shares)
         if is_host:
-            summary = (f"вы раздаёте портов: {len(shares)}" if shares
-                       else "порты пока не раздаются")
+            summary = (f"вы раздаёте {n} {plural(n, 'порт', 'порта', 'портов')}"
+                       if shares else "порты пока не раздаются")
         else:
             host_name = str(lobby.get("host_name") or "хоста")
-            summary = (f"порты хоста {host_name} · {len(shares)}" if shares
-                       else f"порты хоста {host_name} · пока пусто")
+            summary = (f"у хоста {host_name} · {n} {plural(n, 'порт', 'порта', 'портов')}"
+                       if shares else f"хост {host_name} пока не раздаёт порты")
         if self.share_summary is not None:
             self.share_summary.configure(text=summary)
 
@@ -1000,45 +999,44 @@ class App:
             if not shares:
                 empty = tk.Frame(inner, bg=PANEL)
                 empty.pack(fill="x", padx=6, pady=10)
-                tk.Label(empty, text="Портов пока нет", bg=PANEL, fg=MUTED,
-                         font=font(9)).pack(side="left")
-                Button(empty, "Добавить порт", self._open_picker, kind="soft", size=8,
-                       padx=10, pady=4).pack(side="left", padx=(10, 0))
+                tk.Label(empty, text="Портов пока нет — добавьте порт игры, "
+                                     "чтобы друзья могли подключиться.",
+                         bg=PANEL, fg=MUTED, font=font(9)).pack(side="left")
+                self._fit_share_height()
                 return
             for share in shares:
-                row = self._share_chip(inner, share["proto"], int(share["port"]),
-                                       str(share.get("name") or ""))
-                tk.Label(row, text="127.0.0.1", bg=CARD, fg=DIM,
-                         font=(MONO, 8)).pack(side="left", padx=(14, 0))
-                Button(row, "✕", lambda k=share["key"]: self.engine.remove_share(k),
-                       kind="danger", size=8, padx=8, pady=2).pack(side="right",
-                                                                    padx=(4, 8), pady=6)
+                port = int(share["port"])
+                row = self._share_row(inner, share["proto"], port,
+                                      str(share.get("name") or ""))
+                tk.Label(row, text=f"→ 127.0.0.1:{port}", bg=CARD, fg=ACCENT_TEXT,
+                         font=(MONO, 9, "bold")).pack(side="left", padx=(12, 0))
+                Button(row, "Убрать", lambda k=share["key"]: self.engine.remove_share(k),
+                       kind="danger", size=8, padx=9, pady=3).pack(
+                    side="right", padx=(4, 8), pady=6)
                 self._copy_button(
-                    row, f"127.0.0.1:{share['port']}",
-                    f"Адрес 127.0.0.1:{share['port']}",
+                    row, f"127.0.0.1:{port}", f"Адрес 127.0.0.1:{port}",
                 ).pack(side="right", padx=(0, 4), pady=6)
+            self._fit_share_height()
             return
 
         active = self.active_join
         shown_active = False
         for share in shares:
-            row = self._share_chip(inner, share["proto"], int(share["port"]),
-                                   str(share.get("name") or ""))
+            port = int(share["port"])
+            row = self._share_row(inner, share["proto"], port,
+                                  str(share.get("name") or ""))
             is_active = bool(
                 active
                 and active.get("proto") == share.get("proto")
-                and int(active.get("port") or 0) == int(share.get("port") or 0)
+                and int(active.get("port") or 0) == port
                 and int(active.get("friend") or 0) in (0, host_id)
             )
             if is_active:
                 shown_active = True
                 addr = f"127.0.0.1:{active['local_port']}"
-                route_label = str((active.get("route") or {}).get("label")
-                                  or "выбираю маршрут…")
                 tk.Label(row, text=f"→ {addr}", bg=CARD, fg=ACCENT_TEXT,
                          font=(MONO, 9, "bold")).pack(side="left", padx=(12, 0))
-                tk.Label(row, text=route_label, bg=CARD, fg=MUTED,
-                         font=font(7)).pack(side="left", padx=(8, 0))
+                self._route_badge(row, active.get("route"))
                 Button(row, "Отключиться", self.engine.stop_join, kind="soft", size=8,
                        padx=10, pady=3).pack(side="right", padx=(0, 8), pady=6)
                 self._copy_button(row, addr, f"Адрес {addr}").pack(
@@ -1049,16 +1047,13 @@ class App:
                                                                       padx=(0, 8), pady=6)
 
         if active and not shown_active:
-            row = self._share_chip(inner, active.get("proto", "tcp"),
+            row = self._share_row(inner, active.get("proto", "tcp"),
                                    int(active.get("port") or 0),
                                    str(active.get("name") or ""))
             addr = f"127.0.0.1:{active['local_port']}"
-            route_label = str((active.get("route") or {}).get("label")
-                              or "выбираю маршрут…")
             tk.Label(row, text=f"→ {addr}", bg=CARD, fg=ACCENT_TEXT,
                      font=(MONO, 9, "bold")).pack(side="left", padx=(12, 0))
-            tk.Label(row, text=route_label, bg=CARD, fg=MUTED,
-                     font=font(7)).pack(side="left", padx=(8, 0))
+            self._route_badge(row, active.get("route"))
             Button(row, "Отключиться", self.engine.stop_join, kind="soft", size=8,
                    padx=10, pady=3).pack(side="right", padx=(0, 8), pady=6)
             self._copy_button(row, addr, f"Адрес {addr}").pack(
@@ -1069,55 +1064,57 @@ class App:
             empty.pack(fill="x", padx=6, pady=10)
             tk.Label(empty, text="Хост пока не раздаёт порты", bg=PANEL, fg=MUTED,
                      font=font(9)).pack(side="left")
+        self._fit_share_height()
 
     # ------------------------------------------------------------------ статус и вход
-    def _relay_label(self) -> str:
-        if self.relay == 100:
-            return "сеть Steam готова"
-        if self.relay in (0, 1, 2, 3, -10):
-            return f"relay {self.relay}/100"
-        return "relay недоступен — прямое P2P"
-
     def _update_footer(self) -> None:
         if not self.ready:
             dot, text = YELLOW, f"Steam: {self._steam_note}"
         else:
-            dot = GREEN if self.relay == 100 else YELLOW
-            text = f"Steam: {self.steam_name}"
-            text += " · " + self._relay_label()
+            dot, text = GREEN, f"Steam: {self.steam_name}"
         try:
             self.footer_dot.itemconfigure(self._footer_dot, fill=dot)
             self.footer_status.configure(text=text)
             st = self.status or {}
-            self.footer_traffic.configure(
-                text=f"↑ {human_bytes(int(st.get('up') or 0))}   "
-                     f"↓ {human_bytes(int(st.get('down') or 0))}")
+            up = int(st.get("up") or 0)
+            down = int(st.get("down") or 0)
+            traffic = ""
+            if up or down:
+                traffic = f"↑ {human_bytes(up)}   ↓ {human_bytes(down)}"
+            self.footer_traffic.configure(text=traffic)
         except tk.TclError:
             pass
 
     def _update_welcome_status(self) -> None:
+        card = self._welcome_join_card
+        if card is None or not card.winfo_exists():
+            return
+        join = self.active_join
         try:
-            if self.welcome_status is not None and self.welcome_status.winfo_exists():
-                if not self.ready:
-                    self.welcome_dot.itemconfigure(self._welcome_dot, fill=YELLOW)
-                    self.welcome_status.configure(text=f"Steam: {self._steam_note}")
-                else:
-                    dot = GREEN if self.relay == 100 else YELLOW
-                    self.welcome_dot.itemconfigure(self._welcome_dot, fill=dot)
-                    state = self._relay_label()
-                    self.welcome_status.configure(
-                        text=f"Steam: {self.steam_name} · {state}")
-            if self._welcome_join is not None and self._welcome_join.winfo_exists():
-                join = self.active_join
-                if join:
-                    route_label = str((join.get("route") or {}).get("label")
-                                      or "выбираю маршрут…")
-                    self._welcome_join.configure(
-                        text=f"Подключение к порту: {join['name']} · "
-                             f"{join['proto'].upper()} {join['port']} → "
-                             f"127.0.0.1:{join['local_port']} · {route_label}")
-                else:
-                    self._welcome_join.configure(text="")
+            if not join:
+                if card.winfo_ismapped():
+                    card.pack_forget()
+                return
+            route = join.get("route") or {}
+            kind = str(route.get("kind") or "")
+            route_label = str(route.get("label") or "подбираю маршрут…")
+            if kind == "direct":
+                badge_bg, badge_fg = "#173326", "#8ff0b4"
+            elif kind == "steam":
+                badge_bg, badge_fg = ACCENT_SOFT, ACCENT_TEXT
+            else:
+                badge_bg, badge_fg = PANEL_2, YELLOW
+            if self._welcome_join_name is not None:
+                self._welcome_join_name.configure(
+                    text=clip(str(join.get("name") or "Подключение"), 28))
+            if self._welcome_join_route is not None:
+                self._welcome_join_route.configure(
+                    text=route_label, bg=badge_bg, fg=badge_fg)
+            if self._welcome_join_addr is not None:
+                self._welcome_join_addr.configure(
+                    text=f"→ 127.0.0.1:{join.get('local_port')}")
+            if not card.winfo_ismapped():
+                card.pack(fill="x", pady=(12, 0))
         except tk.TclError:
             pass
 

@@ -5,8 +5,8 @@ from __future__ import annotations
 import tkinter as tk
 
 from .ui import (
-    ACCENT_SOFT, ACCENT_TEXT, BG, BORDER, Button, DIM, FG, MUTED, PANEL, PANEL_2,
-    ScrollFrame, clip, font, make_avatar,
+    ACCENT_SOFT, ACCENT_TEXT, BG, BORDER, Button, DIM, FG, GREEN, MUTED, PANEL,
+    PANEL_2, ScrollFrame, clip, font, format_code, make_avatar, plural,
 )
 
 
@@ -16,8 +16,8 @@ class FriendsDialog(tk.Toplevel):
         self.app = app
         self.title("Sidelane — друзья")
         self.configure(background=BG)
-        self.geometry("580x600")
-        self.minsize(520, 440)
+        self.geometry("580x560")
+        self.minsize(520, 420)
         self.transient(app.root)
         try:
             self.grab_set()
@@ -119,21 +119,28 @@ class FriendsDialog(tk.Toplevel):
                      font=font(10, "bold")).pack(anchor="w")
 
             if lobby and lobby.get("role") == "h":
-                code = lobby.get("code", "")
-                suffix = " · под паролем" if lobby.get("locked") else ""
-                tk.Label(texts, text=f"Лобби · код {code} · портов: {len(shares)}{suffix}",
-                         bg=PANEL, fg=ACCENT_TEXT, font=font(8)).pack(anchor="w", pady=(2, 0))
-                btn = Button(top, "Войти в лобби",
-                             lambda s=sid, l=lobby: self._join_lobby(s, l),
-                             kind="primary", size=8, padx=11, pady=4)
-                btn.pack(side="right")
+                code = format_code(str(lobby.get("code", "")))
+                nshares = len(shares)
+                line = f"Лобби {code} · {nshares} {plural(nshares, 'порт', 'порта', 'портов')}"
+                if lobby.get("locked"):
+                    line += " · под паролем"
+                tk.Label(texts, text=line, bg=PANEL, fg=ACCENT_TEXT,
+                         font=font(8)).pack(anchor="w", pady=(2, 0))
                 if in_lobby:
-                    btn.set_enabled(False)
+                    tk.Label(top, text="Вы в лобби", bg=PANEL, fg=DIM,
+                             font=font(8)).pack(side="right")
+                else:
+                    Button(top, "Войти в лобби",
+                           lambda s=sid, l=lobby: self._join_lobby(s, l),
+                           kind="primary", size=8, padx=11, pady=4).pack(side="right")
             elif lobby and lobby.get("role") == "m":
-                tk.Label(texts, text=f"В лобби {lobby.get('code', '')} (участник)",
+                code = format_code(str(lobby.get("code", "")))
+                tk.Label(texts, text=f"В лобби {code} · участник",
                          bg=PANEL, fg=MUTED, font=font(8)).pack(anchor="w", pady=(2, 0))
             elif shares:
-                tk.Label(texts, text=f"Раздаёт портов напрямую: {len(shares)}",
+                nshares = len(shares)
+                tk.Label(texts, text=f"Раздаёт напрямую · "
+                                     f"{nshares} {plural(nshares, 'порт', 'порта', 'портов')}",
                          bg=PANEL, fg=ACCENT_TEXT, font=font(8)).pack(anchor="w", pady=(2, 0))
             elif info is not None and info.get("sidelane"):
                 tk.Label(texts, text="Sidelane запущен", bg=PANEL, fg=MUTED,
@@ -148,19 +155,19 @@ class FriendsDialog(tk.Toplevel):
                     row = tk.Frame(block, bg=PANEL_2, highlightbackground=BORDER,
                                    highlightthickness=1)
                     row.pack(fill="x", padx=10, pady=(0, 8))
-                    tk.Label(row, text=share["proto"].upper(), bg=ACCENT_SOFT,
-                             fg=ACCENT_TEXT, font=font(7, "bold"), padx=5,
-                             pady=1).pack(side="left", padx=(8, 6), pady=6)
-                    tk.Label(row, text=str(share["port"]), bg=PANEL_2, fg=FG,
-                             font=("Consolas", 9, "bold")).pack(side="left")
+                    tk.Label(row, text=f"{share['proto'].upper()} {share['port']}",
+                             bg=ACCENT_SOFT, fg=ACCENT_TEXT, font=font(8, "bold"),
+                             padx=7, pady=2).pack(side="left", padx=(8, 8), pady=6)
                     tk.Label(row, text=clip(share.get("name", ""), 22), bg=PANEL_2,
-                             fg=MUTED, font=font(8)).pack(side="left", padx=(8, 0))
-                    btn = Button(row, "Подключиться",
-                                 lambda s=sid, sh=share: self._join_direct(s, sh),
-                                 kind="primary", size=8, padx=10, pady=3)
-                    btn.pack(side="right", padx=8, pady=5)
+                             fg=MUTED, font=font(8)).pack(side="left")
                     if in_lobby:
-                        btn.set_enabled(False)
+                        tk.Label(row, text="Вы в лобби", bg=PANEL_2, fg=DIM,
+                                 font=font(8)).pack(side="right", padx=8, pady=6)
+                    else:
+                        Button(row, "Подключиться",
+                               lambda s=sid, sh=share: self._join_direct(s, sh),
+                               kind="primary", size=8, padx=10, pady=3).pack(
+                            side="right", padx=8, pady=6)
 
         parts = [f"В сети: {len(online)}"]
         skipped = len(online) - len(running)

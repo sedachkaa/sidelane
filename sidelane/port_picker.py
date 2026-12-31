@@ -28,8 +28,8 @@ class PortPicker(tk.Toplevel):
         self.resizable(True, True)
         self.transient(app.root)
         self.grab_set()
-        self.geometry("780x740")
-        self.minsize(700, 620)
+        self.geometry("780x720")
+        self.minsize(680, 580)
         self._build()
         self._scan()
 
@@ -51,19 +51,21 @@ class PortPicker(tk.Toplevel):
         self._build_manual(manual)
 
         search_row = tk.Frame(self, bg=BG)
-        search_row.pack(fill="x", padx=20, pady=(0, 6))
+        search_row.pack(fill="x", padx=20, pady=(0, 8))
+        tk.Label(search_row, text="Поиск", bg=BG, fg=MUTED, font=font(9)).pack(
+            side="left", padx=(0, 8))
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_a: self._render())
         entry = tk.Entry(search_row, textvariable=self.search_var, bg=PANEL,
                          fg=FG, insertbackground=FG, relief="flat",
                          highlightthickness=1, highlightbackground=BORDER,
                          highlightcolor=ACCENT, font=font(9))
-        entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+        entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 10))
         self.show_all = tk.BooleanVar(value=False)
         tk.Checkbutton(search_row, text="Показывать все порты", variable=self.show_all,
                        command=self._render, bg=BG, fg=MUTED, activebackground=BG,
                        activeforeground=FG, selectcolor=PANEL, bd=0, highlightthickness=0,
-                       font=font(8)).pack(side="left")
+                       font=font(9)).pack(side="left")
 
         self.list_wrap = tk.Frame(self, bg=BG)
         self.list_wrap.pack(fill="both", expand=True, padx=20)
@@ -73,12 +75,12 @@ class PortPicker(tk.Toplevel):
         footer = tk.Frame(self, bg=BG)
         footer.pack(fill="x", padx=20, pady=(10, 16))
         self.sel_label = tk.Label(footer, text="Ничего не выбрано", bg=BG, fg=MUTED,
-                                  font=font(8))
+                                  font=font(9))
         self.sel_label.pack(side="left")
         Button(footer, "Отмена", self._cancel, kind="quiet", size=9,
-               padx=14, pady=5).pack(side="right", padx=(6, 0))
+               padx=14, pady=6).pack(side="right", padx=(6, 0))
         self.add_btn = Button(footer, "Раздать выбранные", self._submit, kind="primary",
-                              size=9, padx=14, pady=5)
+                              size=9, weight="bold", padx=15, pady=6)
         self.add_btn.pack(side="right")
         self.add_btn.set_enabled(False)
 
@@ -110,12 +112,12 @@ class PortPicker(tk.Toplevel):
 
         presets = tk.Frame(parent, bg=PANEL)
         presets.pack(fill="x", padx=10, pady=(0, 9))
-        tk.Label(presets, text="Популярное:", bg=PANEL, fg=DIM, font=font(8)).pack(
+        tk.Label(presets, text="Популярное:", bg=PANEL, fg=MUTED, font=font(8)).pack(
             side="left", padx=(0, 4))
         for title, proto, port in PRESETS:
             Button(presets, f"{title} {port}",
                    lambda p=proto, n=port: self._fill(p, n),
-                   kind="quiet", size=7, padx=6, pady=2).pack(side="left", padx=2)
+                   kind="quiet", size=8, padx=7, pady=3).pack(side="left", padx=2)
 
     def _set_proto(self, proto: str) -> None:
         self._proto = proto
@@ -135,8 +137,9 @@ class PortPicker(tk.Toplevel):
         except Exception as exc:  # noqa: BLE001
             self.app._log("warn", f"Не смог прочитать список портов: {exc}")
             rows = []
-        self.rows = rows
-        self._render()
+        if rows != self.rows:
+            self.rows = rows
+            self._render()
         self._after = self.after(3000, self._scan)
 
     def _visible_rows(self) -> list[dict]:
@@ -184,13 +187,13 @@ class PortPicker(tk.Toplevel):
                 round_rect(mark, 1, 1, 15, 15, 4, fill=bg, outline=DIM)
 
             tk.Label(item, text=f"{row['port']}", bg=bg, fg=FG,
-                     font=(MONO, 10, "bold")).pack(side="left", padx=(0, 8))
+                     font=(MONO, 10, "bold")).pack(side="left", padx=(0, 10))
             tk.Label(item, text=row["proto"].upper(), bg=bg, fg=ACCENT_TEXT,
-                     font=font(7, "bold")).pack(side="left", padx=(0, 10))
+                     font=font(8, "bold")).pack(side="left", padx=(0, 10))
             title = row["game"] or row["process"] or f"порт {row['port']}"
-            tk.Label(item, text=clip(title, 46), bg=bg, fg=FG if row["game"] else MUTED,
-                     font=font(9)).pack(side="left")
-            tk.Label(item, text=row["process"], bg=bg, fg=DIM,
+            tk.Label(item, text=clip(title, 42), bg=bg, fg=FG if row["game"] else MUTED,
+                     font=font(10)).pack(side="left")
+            tk.Label(item, text=clip(row["process"], 24), bg=bg, fg=DIM,
                      font=font(8)).pack(side="right", padx=10)
 
             for widget in (item, mark) + tuple(item.winfo_children()):
