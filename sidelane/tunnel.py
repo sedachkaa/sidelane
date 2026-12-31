@@ -46,7 +46,9 @@ from .steamnet import (
 
 CHUNK = 32 * 1024
 MAX_BUFFER = 4 * 1024 * 1024
-PENDING_CAP = 512 * 1024
+# Не копим больше ~128 КБ в очереди Steam на одно соединение: при 1 МБ/с это
+# ~0.13 с задержки для мелких игровых пакетов вместо ~2 с при старых 512 КБ.
+PENDING_CAP = 128 * 1024
 UDP_IDLE_TIMEOUT = 180.0
 UDP_MAX_DGRAMS = 128
 PRESENCE_EVERY = 18.0

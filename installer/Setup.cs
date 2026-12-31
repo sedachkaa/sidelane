@@ -9,8 +9,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Sidelane Setup")]
 [assembly: AssemblyDescription("Установщик Sidelane")]
 [assembly: AssemblyProduct("Sidelane")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
 
 namespace SidelaneSetup
 {
@@ -542,7 +542,7 @@ namespace SidelaneSetup
                 @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Sidelane"))
             {
                 key.SetValue("DisplayName", "Sidelane");
-                key.SetValue("DisplayVersion", "1.1.0");
+                key.SetValue("DisplayVersion", "1.1.1");
                 key.SetValue("Publisher", "Sidelane");
                 key.SetValue("InstallLocation", InstallDir);
                 key.SetValue("DisplayIcon", "\"" + exe + "\",0");

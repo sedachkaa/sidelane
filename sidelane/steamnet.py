@@ -26,6 +26,7 @@ from ctypes import (
     c_bool,
     c_char_p,
     c_int,
+    c_int32,
     c_uint8,
     c_uint32,
     c_uint64,
@@ -87,6 +88,16 @@ INVALID_SOCKET = 0xFFFFFFFF
 
 IDENTITY_TYPE_STEAMID = 16
 IDENTITY_SIZE = 136
+
+# --- конфигурация ISteamNetworkingUtils ---
+# По умолчанию SteamNetworkingSockets ограничивает каждое соединение 256 КБ/с.
+# Для игрового потока Minecraft этого мало: очередь растёт, а мелкие пакеты ждут
+# за ней секундами. Поднимаем лимит с запасом (1 МБ/с) на все соединения.
+NET_CONFIG_GLOBAL = 1
+NET_CONFIG_INT32 = 1
+NET_CONFIG_SEND_RATE_MIN = 10
+NET_CONFIG_SEND_RATE_MAX = 11
+STEAM_SEND_RATE = 1024 * 1024
 
 FRIEND_FLAG_IMMEDIATE = 0x04
 
@@ -480,6 +491,23 @@ class SteamNet:
         )
         if set_cb:
             set_cb(self.nutils, self._cb_ref)
+
+        # Поднимаем лимит скорости отправки SteamNetworkingSockets (по умолчанию 256 КБ/с).
+        self._set_config_value = self._bind(
+            "SteamAPI_ISteamNetworkingUtils_SetConfigValue",
+            c_bool,
+            (P, c_int, c_int, c_void_p, c_int, c_void_p),
+        )
+        if self._set_config_value:
+            rate = c_int32(STEAM_SEND_RATE)
+            for key in (NET_CONFIG_SEND_RATE_MIN, NET_CONFIG_SEND_RATE_MAX):
+                try:
+                    self._set_config_value(
+                        self.nutils, key, NET_CONFIG_GLOBAL, None,
+                        NET_CONFIG_INT32, byref(rate),
+                    )
+                except Exception:
+                    pass
 
         init_relay = self._bind("SteamAPI_ISteamNetworkingUtils_InitRelayNetworkAccess", None, (P,))
         if init_relay:
