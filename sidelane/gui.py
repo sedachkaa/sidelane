@@ -345,9 +345,11 @@ class App:
     def _join_direct(self, sid: int, share: dict) -> None:
         if self._busy():
             return
+        info = self.presence.get(int(sid)) or {}
         try:
             self.engine.start_join(sid, share["proto"], int(share["port"]),
-                                   int(share.get("virtual_port") or 0))
+                                   int(share.get("virtual_port") or 0),
+                                   direct=info.get("direct"))
         except Exception as exc:  # noqa: BLE001
             self._set_welcome_error(str(exc))
 
@@ -696,7 +698,8 @@ class App:
         host_id = int(self.lobby.get("host_id") or 0)
         try:
             self.engine.start_join(host_id, share["proto"], int(share["port"]),
-                                   int(share.get("virtual_port") or 0))
+                                   int(share.get("virtual_port") or 0),
+                                   direct=self.lobby.get("direct"))
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("Не подключиться", str(exc), parent=self.root)
 
@@ -940,7 +943,8 @@ class App:
         join = self.active_join
         join_sig = (
             (join.get("friend"), join.get("proto"), join.get("port"),
-             join.get("local_port"), join.get("name"))
+             join.get("local_port"), join.get("name"),
+             ((join.get("route") or {}).get("label")))
             if join else None
         )
         return (
@@ -1029,8 +1033,12 @@ class App:
             if is_active:
                 shown_active = True
                 addr = f"127.0.0.1:{active['local_port']}"
+                route_label = str((active.get("route") or {}).get("label")
+                                  or "выбираю маршрут…")
                 tk.Label(row, text=f"→ {addr}", bg=CARD, fg=ACCENT_TEXT,
                          font=(MONO, 9, "bold")).pack(side="left", padx=(12, 0))
+                tk.Label(row, text=route_label, bg=CARD, fg=MUTED,
+                         font=font(7)).pack(side="left", padx=(8, 0))
                 Button(row, "Отключиться", self.engine.stop_join, kind="soft", size=8,
                        padx=10, pady=3).pack(side="right", padx=(0, 8), pady=6)
                 self._copy_button(row, addr, f"Адрес {addr}").pack(
@@ -1045,8 +1053,12 @@ class App:
                                    int(active.get("port") or 0),
                                    str(active.get("name") or ""))
             addr = f"127.0.0.1:{active['local_port']}"
+            route_label = str((active.get("route") or {}).get("label")
+                              or "выбираю маршрут…")
             tk.Label(row, text=f"→ {addr}", bg=CARD, fg=ACCENT_TEXT,
                      font=(MONO, 9, "bold")).pack(side="left", padx=(12, 0))
+            tk.Label(row, text=route_label, bg=CARD, fg=MUTED,
+                     font=font(7)).pack(side="left", padx=(8, 0))
             Button(row, "Отключиться", self.engine.stop_join, kind="soft", size=8,
                    padx=10, pady=3).pack(side="right", padx=(0, 8), pady=6)
             self._copy_button(row, addr, f"Адрес {addr}").pack(
@@ -1098,10 +1110,12 @@ class App:
             if self._welcome_join is not None and self._welcome_join.winfo_exists():
                 join = self.active_join
                 if join:
+                    route_label = str((join.get("route") or {}).get("label")
+                                      or "выбираю маршрут…")
                     self._welcome_join.configure(
                         text=f"Подключение к порту: {join['name']} · "
                              f"{join['proto'].upper()} {join['port']} → "
-                             f"127.0.0.1:{join['local_port']}")
+                             f"127.0.0.1:{join['local_port']} · {route_label}")
                 else:
                     self._welcome_join.configure(text="")
         except tk.TclError:

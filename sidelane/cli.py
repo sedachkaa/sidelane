@@ -77,8 +77,9 @@ def _short_status(status: dict) -> str:
                      f"↑{human_bytes(share['up'])} ↓{human_bytes(share['down'])}")
     join = status.get("join")
     if join:
+        route = (join.get("route") or {}).get("label") or "выбор маршрута"
         parts.append(f"подключён {join['proto']}:{join['port']} -> 127.0.0.1:{join['local_port']} "
-                     f"conn={join['connections']} "
+                     f"[{route}] conn={join['connections']} "
                      f"↑{human_bytes(join['up'])} ↓{human_bytes(join['down'])}")
     return "  |  ".join(parts)
 
